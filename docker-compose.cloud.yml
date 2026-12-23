@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cck-cloud-postgres
+    environment:
+      POSTGRES_DB: cck_cloud
+      POSTGRES_USER: cck_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_DEV}
+    ports:
+      - "5432:5432"
+    volumes:
+      - cck_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cck_admin -d cck_cloud"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  cck-cloud:
+    build: .
+    container_name: cck-cloud-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - SUPABASE_DB_URL=postgresql://cck_admin:${POSTGRES_PASSWORD:-CHANGE_ME_LOCAL_DEV}@postgres:5432/cck_cloud
+      - CCK_DATA_FILE=/app/data/cck_storage.json
+    volumes:
+      - cck_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  cck_pgdata:
+  cck_data:

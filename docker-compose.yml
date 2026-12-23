@@ -1,0 +1,16 @@
+services:
+  cck-platform:
+    build: .
+    container_name: cck-control-plane
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - CCK_DATA_FILE=/app/data/cck_storage.json
+    volumes:
+      - cck_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  cck_data:

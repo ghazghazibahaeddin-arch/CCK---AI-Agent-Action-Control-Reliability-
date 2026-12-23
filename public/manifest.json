@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "CCK — Agent Reliability & Causal Continuity Platform",
+  "short_name": "CCK",
+  "description": "Checks whether facts and evidence behind AI agent decisions are still valid before protected actions execute.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#020617",
+  "background_color": "#020617",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/cck-icon-400.png",
+      "sizes": "400x400",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

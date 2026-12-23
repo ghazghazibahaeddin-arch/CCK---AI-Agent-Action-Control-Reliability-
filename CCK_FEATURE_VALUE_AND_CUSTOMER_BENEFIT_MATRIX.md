@@ -1,0 +1,30 @@
+# CCK Feature Value and Customer Benefit Matrix
+
+Each entry connects a real capability from `src/governance/capability_registry.ts` to its customer problem, business value, and verification signal.
+
+| Group | Capability | What Problem It Prevents | Business Benefit | How a Customer Verifies Value |
+| :--- | :--- | :--- | :--- | :--- |
+| Build & Test | Action Playground | Deploying untested agent actions straight to live APIs | Safe zero-risk evaluation of `ALLOW` / `BLOCK` / `REQUIRE_APPROVAL` / `REVALIDATE` | Run a preset (e.g., `Metadata SSRF`) and inspect verdict + receipt ID. |
+| Build & Test | CCK Doctor Scanner | Exposed secrets or unsafe MCP configs entering production | Catches misconfigurations before issuing live credentials | Paste a sanitized manifest containing a test secret and confirm redacted critical finding. |
+| Build & Test | Testing Labs & Failure Scenarios | Discovering drift bugs only after production incidents | Repeatable failure verification separated from production audit history | Run Scenarios Suite and compare before/after verdicts. |
+| Build & Test | Pre-Flight Simulator | Breaking valid workflows when rolling out new policy rules | Lower policy-change risk via read-only replay against historical receipts | Review affected `ALLOW`/`BLOCK` transitions prior to policy activation. |
+| Build & Test | Batch Stress Matrix (**Pro**) | Slow manual regression checking across many agent changes | Faster multi-scenario validation for growing teams | Execute up to 20 scenarios via `POST /api/v1/simulator/batch`. |
+| Connect | MCP Runtime Gateway (HTTP & stdio) | Uncontrolled direct tool calls bypassing governance | Standard MCP integration enforcing the same tenant policies & quotas | Call `tools/list` on `/mcp` and evaluate via `cck_evaluate_action`. |
+| Connect | TypeScript SDK, Python SDK & REST API | Custom boilerplate per agent framework | Uniform execution wrapper across LangGraph, CrewAI, OpenAI tool loops, and backends | Call `/api/v1/agents/:id/test-gate` with a scoped project key. |
+| Connect | GitHub PR Causal Impact | Regressions in policies/contracts merging unnoticed | Pre-merge risk checks tied to owning tenant (live App requires credentials) | Run `POST /api/v1/ci/gate-check` locally or link a GitHub App installation. |
+| Connect | Agent Registry & Heartbeats | Shadow/forgotten agents holding stale authority | Single inventory with connection status and quota visibility | Register an agent, send heartbeat, verify status updates to `CONNECTED`. |
+| Protect | Grounded Facts, Evidence & Conflicts | Acting on stale LLM memory or conflicting sources | Deterministic freshness checks and evidence hashing | Invalidate a fact and confirm dependent actions block. |
+| Protect | Causal Dependency Graph | Missing hidden blast radius when a business fact shifts | Automatic drift propagation to all linked capabilities & leases | Bind a capability to an entity field, mutate the fact, verify gate switches `ALLOW` → `BLOCK`. |
+| Protect | Policy Studio & Guardrails | Inconsistent ad-hoc rules embedded in prompts | Centralized deterministic rules + built-in Free fail-closed safeguards | Add a custom rule and confirm matching rule ID appears on the receipt. |
+| Protect | Policy Batch Validator (**Pro**) | Conflicting rule bundles reaching production | Dry-run conflict detection before activation | Run `POST /api/v1/policies/batch-validate` on candidate rules. |
+| Protect | Effect Contracts, Mandates & Delegations | Approval reuse, double charges, and authority creep | Explicit spend ceilings, preconditions, expiration, and idempotency keys | Attempt an action exceeding mandate ceiling and verify block/escalation. |
+| Operate | Action Gate & Gateway Dispatch | Time-of-check to time-of-use (TOCTOU) gap | Commit-time re-checking + explicit `UNKNOWN` recording on timeouts | Simulate timeout during execution and verify `UNKNOWN` without auto double-retry. |
+| Operate | Human Approval Queue (SoD) | Agents self-approving high-impact mutations | Separation of duties with lease-bounded human decisions | Trigger `REQUIRE_APPROVAL` and confirm distinct approver resolves it. |
+| Operate | Incidents, Kill Switches & Causal Room | Runaway agents continuing during an outage or drift event | Instant zero-bypass freeze and isolated partner drift coordination | Engage kill switch and confirm subsequent calls return `BLOCK`. |
+| Proof & Audit | Decision Receipts & Audit Hash Chain | Unable to prove *why* an agent was permitted to act | Tamper-evident SHA-256 hash chain linked per tenant | Call `GET /api/v1/audits/verify-chain` and verify `verified: true`. |
+| Proof & Audit | Historical Replay & Drift Recovery | Confusing past validity with current business reality | Clear read-only comparison between historical snapshot and current state | Run `Analyze Current-State Drift` on an existing receipt. |
+| Proof & Audit | Compliance Export Bundle (**Pro**) | Manual audit assembly for security reviews | Structured tenant-only export with hash-chain integrity proofs | Export bundle as authorized audit/owner role on Pro org. |
+| Org & Admin | Organizations, Invitations & 12-Role RBAC | Over-privileged team access or cross-tenant leaks | Strict least-privilege boundaries per organization | Confirm read-only roles receive HTTP `403` on mutating endpoints. |
+| Org & Admin | Secrets Vault & Alert Webhooks | Long-lived credentials exposed in prompts/logs | Leased secrets, encrypted signing keys, redacted HMAC webhook deliveries | Trigger webhook test and verify cross-tenant access returns HTTP `403`. |
+| Org & Admin | Organization Billing (Whop Pro Monthly) | Unclear team-wide pricing or surprise quota drift | Predictable `$19/month` per organization with live quota usage | Check `GET /api/v1/billing/subscription` usage counts. |
+| Org & Admin | Workspace Security & Guardrail Floor | Individual agents silently downgrading to `OBSERVE_ONLY` | Server-enforced floor locking production organizations fail-closed | Enable `enforce_guardrail_floor` and verify `OBSERVE_ONLY` cannot bypass `BLOCK`. |

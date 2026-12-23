@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cck": {
+      "type": "http",
+      "url": "${CCK_BASE_URL}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CCK_API_KEY}"
+      }
+    }
+  }
+}

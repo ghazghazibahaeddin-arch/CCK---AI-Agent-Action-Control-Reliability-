@@ -1,0 +1,25 @@
+{
+  "executed_at": "2026-12-22T21:08:17.417Z",
+  "results": {
+    "scenario_A_free_and_quota_races": {
+      "status": "PASS",
+      "detail": "orgBurst=0/5 created, projBurst=2/6 created (4x402), agentBurst=4/8 created (4x402)"
+    },
+    "scenario_B_whop_reconcile": {
+      "status": "PASS",
+      "detail": "Missing API key returns honest 503 provider_unavailable; active->unchanged, cancel_at_period_end retains Pro, expired reverts to Free"
+    },
+    "scenario_C_org_billing_isolation": {
+      "status": "PASS",
+      "detail": "Pro org allowed creating secondary org which cleanly starts on Free tier (is_pro=false)"
+    },
+    "scenario_D_causal_workflow": {
+      "status": "PASS",
+      "detail": "ALLOW -> fact invalidated -> BLOCK; tenant audit chain verified=true"
+    },
+    "scenario_E_health_and_capability_registry": {
+      "status": "PASS",
+      "detail": "Health distinguishes app/db/migrations/billing/webhooks/connectors; public & auth capability directories return 6 groups"
+    }
+  }
+}
