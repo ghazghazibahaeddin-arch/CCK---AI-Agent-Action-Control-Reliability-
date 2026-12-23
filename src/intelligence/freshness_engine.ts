@@ -91,7 +91,7 @@ export function selectFreshnessPolicy(params: {
   const riskClass = explicitRiskClass || inferFactRiskClass(entityId, fieldName);
 
   const candidates = policies
-    .filter((p) => p.is_active && (p.tenant_id === tenantId || p.tenant_id === 'tenant_default' || p.tenant_id === '*'))
+    .filter((p) => p.is_active && (p.tenant_id === tenantId || p.tenant_id === '*'))
     .filter((p) => matchesPattern(p.source_id, source))
     .filter((p) => matchesPattern(p.fact_type, fieldName))
     .filter((p) => matchesPattern(p.entity_pattern, entityId));

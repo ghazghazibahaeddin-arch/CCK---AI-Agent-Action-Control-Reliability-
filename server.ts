@@ -1105,8 +1105,9 @@ export function redactObject<T>(obj: T): T {
   if (typeof obj === 'string') {
     return obj
       .replace(/Bearer\s+[A-Za-z0-9_\-.]+/gi, 'Bearer ***REDACTED***')
-      .replace(/cck_live_[A-Za-z0-9_\-]+/gi, 'cck_live_***REDACTED***')
-      .replace(/(?:password|secret|key|token|auth)=["']?[A-Za-z0-9_\-.]+["']?/gi, '$1=***REDACTED***')
+      .replace(/\b(?:cck_(?:live|test|demo)|sk_(?:live|test)|whop|ghp|ghs|github_pat|re)_[A-Za-z0-9_\-]{8,}/gi, '***REDACTED***')
+      .replace(/\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b/g, '***REDACTED_JWT***')
+      .replace(/\b(password|secret|key|token|auth)=["']?[A-Za-z0-9_\-.]+["']?/gi, '$1=***REDACTED***')
       .replace(/\b(?:\d{4}[ -]?){3}\d{4}\b/g, '****-****-****-****') as unknown as T;
   }
   if (Array.isArray(obj)) {

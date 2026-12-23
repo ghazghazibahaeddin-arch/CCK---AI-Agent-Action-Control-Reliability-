@@ -1530,21 +1530,37 @@ export async function verifyAndProcessWhopWebhook(params: {
     eventType === 'membership.went.valid' ||
     eventType === 'membership.created'
   ) {
-    const rawStatus = String(data.status || 'active').toLowerCase();
-    sub.plan_key = effectivePlan.planKey;
-    sub.plan_tier = 'pro';
-    sub.billing_cycle = effectivePlan.billingCycle;
-    sub.status = rawStatus === 'trialing' ? 'trialing' : 'active';
-    sub.cancel_at_period_end = Boolean(data.cancel_at_period_end);
-    if (sub.cancel_at_period_end) {
-      sub.status = 'canceled_at_period_end';
+    const rawStatus = String(data.status || (eventType === 'membership.created' ? '' : 'active')).toLowerCase();
+    const isCreatedNonActive =
+      eventType === 'membership.created' &&
+      rawStatus !== '' &&
+      rawStatus !== 'active' &&
+      rawStatus !== 'trialing' &&
+      rawStatus !== 'valid' &&
+      rawStatus !== 'canceling';
+    if (isCreatedNonActive) {
+      if (membershipId) sub.whop_membership_id = membershipId;
+      if (effectivePlan.whopPlanId) sub.whop_plan_id = effectivePlan.whopPlanId;
+      if (sub.plan_tier === 'free') {
+        sub.status = rawStatus === 'past_due' ? 'past_due' : 'pending_checkout';
+      }
+      summary = `Membership created with non-active status (${rawStatus}) — Pro entitlements NOT granted until active/paid.`;
+    } else {
+      sub.plan_key = effectivePlan.planKey;
+      sub.plan_tier = 'pro';
+      sub.billing_cycle = effectivePlan.billingCycle;
+      sub.status = rawStatus === 'trialing' ? 'trialing' : 'active';
+      sub.cancel_at_period_end = Boolean(data.cancel_at_period_end) || rawStatus === 'canceling';
+      if (sub.cancel_at_period_end) {
+        sub.status = 'canceled_at_period_end';
+      }
+      if (membershipId) sub.whop_membership_id = membershipId;
+      if (effectivePlan.whopPlanId) sub.whop_plan_id = effectivePlan.whopPlanId;
+      if (manageUrl) sub.manage_url = manageUrl;
+      sub.current_period_start = periodStartRaw || sub.current_period_start || occurredAtIso;
+      sub.current_period_end = periodEndRaw || sub.current_period_end || new Date(occurredAtMs + defaultDurationMs).toISOString();
+      summary = `Membership activated (${sub.status}) on CCK Pro (${effectivePlan.billingCycle}).`;
     }
-    if (membershipId) sub.whop_membership_id = membershipId;
-    if (effectivePlan.whopPlanId) sub.whop_plan_id = effectivePlan.whopPlanId;
-    if (manageUrl) sub.manage_url = manageUrl;
-    sub.current_period_start = periodStartRaw || sub.current_period_start || occurredAtIso;
-    sub.current_period_end = periodEndRaw || sub.current_period_end || new Date(occurredAtMs + defaultDurationMs).toISOString();
-    summary = `Membership activated (${sub.status}) on CCK Pro (${effectivePlan.billingCycle}).`;
   } else if (eventType === 'membership.updated') {
     const rawStatus = String(data.status || '').toLowerCase();
     if (membershipId) sub.whop_membership_id = membershipId;
@@ -1618,7 +1634,7 @@ export async function verifyAndProcessWhopWebhook(params: {
     const cancelAtEnd = Boolean(data.cancel_at_period_end);
     const periodEndMs = periodEndRaw ? Date.parse(periodEndRaw) : sub.current_period_end ? Date.parse(sub.current_period_end) : 0;
     const rawCancelStatus = String(data.status || '').toLowerCase();
-    if (cancelAtEnd && Number.isFinite(periodEndMs) && periodEndMs > Date.now() && rawCancelStatus !== 'canceled' && rawCancelStatus !== 'expired') {
+    if (cancelAtEnd && resolvedPlan && Number.isFinite(periodEndMs) && periodEndMs > Date.now() && rawCancelStatus !== 'canceled' && rawCancelStatus !== 'expired') {
       sub.status = 'canceled_at_period_end';
       sub.plan_tier = 'pro';
       sub.plan_key = effectivePlan.planKey;
@@ -1815,7 +1831,21 @@ export async function reconcileWhopSubscription(params: {
     const prevEnd = sub.current_period_end || null;
     const prevCancelAtEnd = Boolean(sub.cancel_at_period_end);
 
+    const remotePlanObj = (remote.plan && typeof remote.plan === 'object' ? remote.plan : {}) as Record<string, unknown>;
+    const remotePlanId = String(remote.plan_id || remotePlanObj.id || remote.variant_id || '').trim();
     if (remoteStatus === 'active' || remoteStatus === 'trialing') {
+      if (remotePlanId && config.proMonthlyPlanId && remotePlanId !== config.proMonthlyPlanId) {
+        return {
+          ok: false,
+          status: 'provider_error',
+          changed: false,
+          httpStatus: 409,
+          tenant_id: tenantId,
+          subscription: sub,
+          entitlements: getTenantEntitlements(store, tenantId),
+          detail: `Remote Whop membership plan (${remotePlanId}) does not match configured CCK Pro plan ID; refused entitlement elevation.`,
+        };
+      }
       if (remoteCancelAtEnd && remotePeriodEnd && Date.parse(remotePeriodEnd) > Date.now()) {
         sub.status = 'canceled_at_period_end';
         sub.plan_tier = 'pro';

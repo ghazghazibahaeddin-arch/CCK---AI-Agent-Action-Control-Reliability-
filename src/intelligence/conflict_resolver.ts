@@ -71,7 +71,7 @@ export function selectConflictPolicy(params: {
   fieldName: string;
 }): ConflictResolutionPolicy {
   const { policies, tenantId, entityId, fieldName } = params;
-  const active = policies.filter((p) => p.is_active && (p.tenant_id === tenantId || p.tenant_id === 'tenant_default' || p.tenant_id === '*'));
+  const active = policies.filter((p) => p.is_active && (p.tenant_id === tenantId || p.tenant_id === '*'));
   const scored = active
     .filter((p) => wildcardMatch(p.entity_pattern, entityId) && wildcardMatch(p.field_pattern, fieldName))
     .map((p) => {

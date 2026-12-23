@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, LifeBuoy, Mail, ShieldCheck, X } from 'lucide-react';
 
 export const CCK_SUPPORT_EMAIL = 'bahaghazghazi@gmail.com';
@@ -33,6 +33,19 @@ export const SupportContactModal: React.FC<SupportModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [copied, setCopied] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setCategory(defaultCategory);
+    }
+  }, [open, defaultCategory]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   if (!open) return null;
 
@@ -46,7 +59,8 @@ export const SupportContactModal: React.FC<SupportModalProps> = ({
     try {
       await navigator.clipboard.writeText(CCK_SUPPORT_EMAIL);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
     } catch {
       // Clipboard fallback ignored
     }

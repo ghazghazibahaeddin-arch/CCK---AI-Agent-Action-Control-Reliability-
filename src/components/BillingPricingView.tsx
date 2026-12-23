@@ -158,6 +158,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState<boolean>(false);
   const [canceling, setCanceling] = useState<boolean>(false);
+  const [reconciling, setReconciling] = useState<boolean>(false);
   const [downloadingBundle, setDownloadingBundle] = useState<boolean>(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -206,8 +207,8 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
         if (plansRes.ok) {
           const pData = await plansRes.json().catch(() => ({}));
           if (Array.isArray(pData.plans)) setPlans(pData.plans);
-          setSandboxMode(Boolean(pData.sandbox ?? true));
-          setCheckoutReady(Boolean(pData.checkout_ready));
+          if (typeof pData.sandbox === 'boolean') setSandboxMode(pData.sandbox);
+          if (typeof pData.checkout_ready === 'boolean') setCheckoutReady(pData.checkout_ready);
           if (pData.config_status) setConfigStatus(pData.config_status);
           if (Array.isArray(pData.missing_env_vars)) setMissingEnvVars(pData.missing_env_vars);
           setMonthlyPlanConfigured(
@@ -223,8 +224,8 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
             setEntitlements(sData.entitlements);
             onEntitlementsUpdatedRef.current?.(sData.entitlements);
           }
-          setSandboxMode(Boolean(sData.sandbox ?? true));
-          setCheckoutReady(Boolean(sData.checkout_ready));
+          if (typeof sData.sandbox === 'boolean') setSandboxMode(sData.sandbox);
+          if (typeof sData.checkout_ready === 'boolean') setCheckoutReady(sData.checkout_ready);
           if (sData.config_status) setConfigStatus(sData.config_status);
           if (Array.isArray(sData.missing_env_vars)) setMissingEnvVars(sData.missing_env_vars);
           setMonthlyPlanConfigured(
@@ -252,8 +253,37 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
   );
 
   useEffect(() => {
+    setActiveCheckoutSession(null);
+    setCancelConfirmOpen(false);
+    setCopiedUrl(false);
+    setErrorBanner(null);
     loadBillingState(false);
   }, [loadBillingState, tenantId]);
+
+  const handleReconcileWithWhop = async () => {
+    setReconciling(true);
+    setErrorBanner(null);
+    try {
+      const res = await apiFetch('/api/v1/billing/reconcile', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.detail || data.error || 'Could not sync subscription with Whop.';
+        setErrorBanner(msg);
+        onNotification(msg, 'error');
+        return;
+      }
+      if (data.entitlements) {
+        setEntitlements(data.entitlements);
+        onEntitlementsUpdatedRef.current?.(data.entitlements);
+      }
+      onNotification(data.detail || 'Subscription synced with Whop.', data.changed ? 'success' : 'info');
+      loadBillingState(true);
+    } catch {
+      onNotification('Network error while reconciling with Whop.', 'error');
+    } finally {
+      setReconciling(false);
+    }
+  };
 
   const handleStartCheckout = async (planKey: 'pro_monthly') => {
     setErrorBanner(null);
@@ -695,6 +725,18 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
               <span>{downloadingBundle ? 'Exporting...' : 'Signed Compliance Bundle (Pro)'}</span>
             </button>
 
+            {entitlements?.whop_membership_id && canManageBilling && (
+              <button
+                type="button"
+                disabled={reconciling}
+                onClick={handleReconcileWithWhop}
+                className={`px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center space-x-1.5 ${bgSubtle} hover:border-cyan-500 disabled:opacity-60`}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-cyan-500 ${reconciling ? 'animate-spin' : ''}`} />
+                <span>{reconciling ? 'Syncing...' : 'Sync with Whop'}</span>
+              </button>
+            )}
+
             {toSafeExternalHref(entitlements?.manage_url) && (
               <a
                 href={toSafeExternalHref(entitlements?.manage_url) || '#'}
@@ -944,7 +986,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
             </div>
 
             <div className="pt-5 space-y-2">
-              {checkoutReady && !monthlyPlanConfigured ? (
+              {!monthlyPlanConfigured ? (
                 <div className={`rounded-xl border p-3 text-xs space-y-2 ${bgSubtle}`}>
                   <p className={textMuted}>
                     Monthly billing is not configured on this server (<code className="font-mono">WHOP_PRO_MONTHLY_PLAN_ID</code> unset).
@@ -969,14 +1011,16 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
               ) : (
                 <button
                   type="button"
-                  disabled={creatingCheckout !== null}
+                  disabled={creatingCheckout !== null || !checkoutReady}
                   onClick={() => handleStartCheckout(selectedProKey)}
-                  className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-60 text-slate-950 font-bold text-xs transition-colors flex items-center justify-center space-x-2"
+                  className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-60 disabled:cursor-not-allowed text-slate-950 font-bold text-xs transition-colors flex items-center justify-center space-x-2"
                 >
                   <span>
                     {creatingCheckout === selectedProKey
                       ? 'Creating Whop Checkout...'
-                      : 'Upgrade to Pro Monthly — $19/mo'}
+                      : !checkoutReady
+                        ? 'Checkout Unavailable (Config Required)'
+                        : 'Upgrade to Pro Monthly — $19/mo'}
                   </span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </button>
