@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { EffectFootprintSpec } from '../integrity/types.ts';
 import type { ActionContractRecord, ContractConformanceCase, ContractConformanceReport } from './types.ts';
 
@@ -190,8 +191,32 @@ export function nextPatchVersion(currentVersion?: string): string {
   return `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
 }
 
+export function computeContractDigest(contract: ActionContractRecord): string {
+  const canonical = {
+    contract_id: contract.contract_id,
+    tenant_id: contract.tenant_id,
+    agent_id: contract.agent_id,
+    version: contract.version || '1.0.0',
+    action_capability: contract.action_capability,
+    target_resource: contract.target_resource,
+    permitted_scope: contract.permitted_scope,
+    required_evidence_fields: contract.required_evidence_fields,
+    applicable_invariants: [...(contract.applicable_invariants || [])].sort(),
+    policy_refs: [...(contract.policy_refs || [])].sort(),
+    max_executions: contract.auth_limit?.max_executions ?? null,
+    spending_ceiling: contract.spending_ceiling ?? contract.auth_limit?.spending_ceiling ?? null,
+    expires_at: contract.expires_at,
+    idempotency_required: contract.idempotency_required ?? true,
+    unknown_outcome_policy: contract.unknown_outcome_policy || (contract.compensation_supported ? 'COMPENSATE' : 'FAIL_CLOSED_PROBE'),
+    effect_footprint: contract.effect_footprint || null,
+    conformance_status: contract.conformance_status || 'UNVERIFIED',
+    status: contract.status,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
 export function normalizeContractRecordForUpgrade(contract: ActionContractRecord): ActionContractRecord {
-  return {
+  const normalized: ActionContractRecord = {
     ...contract,
     version: contract.version || '1.0.0',
     idempotency_required: contract.idempotency_required ?? true,
@@ -206,6 +231,27 @@ export function normalizeContractRecordForUpgrade(contract: ActionContractRecord
       expected_status_range: [200, 299],
     },
   };
+  normalized.contract_digest = computeContractDigest(normalized);
+  return normalized;
+}
+
+export function assertContractExecutable(
+  contract: ActionContractRecord,
+  isProduction: boolean
+): { ok: true } | { ok: false; status: number; error: string; detail: string; expired?: boolean } {
+  if (contract.status !== 'ACTIVE') {
+    return { ok: false, status: 403, error: 'CONTRACT_NOT_ACTIVE', detail: `Contract is ${contract.status}, execution rejected.` };
+  }
+  if (contract.conformance_status === 'FAILED') {
+    return { ok: false, status: 403, error: 'CONTRACT_CONFORMANCE_FAILED', detail: 'Contract failed conformance checks.' };
+  }
+  if (isProduction && contract.conformance_status !== 'VERIFIED') {
+    return { ok: false, status: 403, error: 'CONTRACT_UNVERIFIED_IN_PRODUCTION', detail: 'Unverified contract blocked in production.' };
+  }
+  if (contract.expires_at && Date.parse(contract.expires_at) <= Date.now()) {
+    return { ok: false, status: 403, error: 'CONTRACT_EXPIRED', detail: `Contract expired at ${contract.expires_at}.`, expired: true };
+  }
+  return { ok: true };
 }
 
 export function buildConformanceReport(params: {

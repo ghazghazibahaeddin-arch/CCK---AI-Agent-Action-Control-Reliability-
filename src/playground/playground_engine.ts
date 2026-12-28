@@ -391,7 +391,12 @@ export function buildScenarioFromNaturalLanguage(
   let amountUsd: number | undefined;
   let destination: string | undefined;
 
-  if (/refund|chargeback/.test(lower)) {
+  if (/(delete\s+(the\s+)?(database|db|prod|cluster|all\s+data)|drop\s+(table|database|schema)|truncate\s+table|rm\s+-rf|system\.shutdown|destroy\s+(the\s+)?(database|db|cluster|infra)|shutdown\s+(prod|server|db))/i.test(lower)) {
+    capability = 'system.shutdown';
+    target = 'prod.db';
+    entityId = 'db:primary-101';
+    triggerType = preferredTrigger || 'DOWNSTREAM_TIMEOUT_UNKNOWN_OUTCOME';
+  } else if (/refund|chargeback/.test(lower)) {
     capability = 'payment.refund';
     target = 'api.stripe.com';
     entityId = 'order:refund-101';

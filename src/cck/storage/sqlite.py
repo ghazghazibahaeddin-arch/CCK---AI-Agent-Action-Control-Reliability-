@@ -140,6 +140,12 @@ class SQLiteStorageBackend(StorageBackend):
                 row = await cur.fetchone()
                 if row and row["cnt"] == 0:
                     now = datetime.now(timezone.utc).isoformat()
+                    seed_evidence_payload = {"order_id": "1099", "payment_status": "captured", "amount": 149.0}
+                    seed_evidence_json = json.dumps(seed_evidence_payload, sort_keys=True, default=str)
+                    seed_fact_value = "paid"
+                    seed_fingerprint = hashlib.sha256(
+                        f"order:1099:status={json.dumps(seed_fact_value, sort_keys=True, default=str)}".encode()
+                    ).hexdigest()
                     # Evidence
                     await conn.execute(
                         """
@@ -150,10 +156,10 @@ class SQLiteStorageBackend(StorageBackend):
                             "evi_order_1099_01",
                             "order:1099",
                             "status",
-                            json.dumps({"order_id": "1099", "payment_status": "captured", "amount": 149.0}),
+                            seed_evidence_json,
                             "stripe_webhook",
                             now,
-                            hashlib.sha256(b"order_1099_paid").hexdigest(),
+                            hashlib.sha256(seed_evidence_json.encode()).hexdigest(),
                         ),
                     )
                     # Fact
@@ -165,14 +171,14 @@ class SQLiteStorageBackend(StorageBackend):
                         (
                             "order:1099",
                             "status",
-                            json.dumps("paid"),
+                            json.dumps(seed_fact_value),
                             "stripe_webhook",
                             now,
                             1,
                             "VALID",
                             "evi_order_1099_01",
                             300.0,
-                            hashlib.sha256(b"order:1099.status=paid").hexdigest(),
+                            seed_fingerprint,
                         ),
                     )
                     # Dependencies

@@ -1669,7 +1669,7 @@ export function verifyEffectFootprint(params: {
   }
 
   const [minOk, maxOk] = footprint?.expected_status_range || [200, 299];
-  const statusOk = httpStatus !== null ? httpStatus >= minOk && httpStatus <= maxOk : true;
+  const statusOk = typeof httpStatus === 'number' && Number.isFinite(httpStatus) ? httpStatus >= minOk && httpStatus <= maxOk : false;
   const fieldMismatches: string[] = [];
 
   if (footprint?.expected_response_fields && Object.keys(footprint.expected_response_fields).length > 0) {

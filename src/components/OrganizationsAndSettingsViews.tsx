@@ -604,7 +604,7 @@ export const OrganizationsTeamView: React.FC<
                         isDark ? 'bg-slate-950 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'
                       }`}
                     >
-                      {RBAC_ROLE_OPTIONS.map((r) => (
+                      {RBAC_ROLE_OPTIONS.filter((r) => r.value !== 'org_owner' || userRole === 'org_owner' || m.role === 'org_owner').map((r) => (
                         <option key={r.value} value={r.value}>
                           {r.label}
                         </option>
@@ -665,7 +665,7 @@ export const OrganizationsTeamView: React.FC<
                     isDark ? 'bg-slate-950 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'
                   }`}
                 >
-                  {RBAC_ROLE_OPTIONS.map((r) => (
+                  {RBAC_ROLE_OPTIONS.filter((r) => r.value !== 'org_owner' || userRole === 'org_owner').map((r) => (
                     <option key={r.value} value={r.value}>
                       {r.value}
                     </option>

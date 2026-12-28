@@ -2135,8 +2135,11 @@ export default function App() {
       });
       if (res.ok) {
         const data = (await res.json().catch(() => null)) as ApiKeyItem | null;
-        if (data) setNewlyCreatedKey(data);
-        fetchApiKeys(targetProjId);
+        if (data) {
+          setNewlyCreatedKey(data);
+          setApiKeys((prev) => [data, ...prev.filter((k) => k.key_id !== data.key_id)]);
+        }
+        await fetchApiKeys(targetProjId);
         fetchAudits();
         showNotification('API Key issued successfully. Copy your plaintext token now.', 'success');
         return data;
@@ -2921,11 +2924,22 @@ export default function App() {
             },
           });
           if (signUpErr) {
-            const msg = formatSupabaseAuthError(signUpErr);
-            setAuthError(msg);
-            showNotification(msg, 'error');
-            return;
-          }
+            const lowerSignUpErr = (signUpErr.message || '').toLowerCase();
+            const isSmtpOrEmailOutage =
+              signUpErr.status === 500 ||
+              signUpErr.status === 502 ||
+              signUpErr.status === 503 ||
+              lowerSignUpErr.includes('error sending confirmation email') ||
+              lowerSignUpErr.includes('email rate limit') ||
+              lowerSignUpErr.includes('smtp');
+            if (!isSmtpOrEmailOutage) {
+              const msg = formatSupabaseAuthError(signUpErr);
+              setAuthError(msg);
+              showNotification(msg, 'error');
+              return;
+            }
+            // Fall through to CCK's local /api/v1/auth/register when Supabase SMTP is unavailable.
+          } else {
           // Supabase returns an empty identities array instead of an error when an email already exists
           if (
             signUpData.user &&
@@ -2985,6 +2999,7 @@ export default function App() {
           );
           showNotification('Confirmation email sent. Please verify your email before signing in.', 'info');
           return;
+          }
         }
 
         // Login mode with Supabase configured
@@ -6033,7 +6048,7 @@ if (verdict.decision === 'ALLOW') {
                             <td className="py-2.5 px-3 text-cyan-500">{k.key_prefix}</td>
                             <td className="py-2.5 px-3">
                               <div className="flex flex-wrap gap-1">
-                                {(k.scopes && k.scopes.length > 0 ? k.scopes : ['*']).map((sc) => (
+                                {(k.scopes && k.scopes.length > 0 ? k.scopes : ['none']).map((sc) => (
                                   <span
                                     key={sc}
                                     className={`px-1.5 py-0.5 rounded text-[10px] border ${
@@ -9153,9 +9168,9 @@ await withCCKGuard(
                         <input
                           type={showAuthPassword ? 'text' : 'password'}
                           required
-                          minLength={6}
+                          minLength={authMode === 'register' ? 15 : 1}
                           autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
-                          placeholder="Min 6 characters"
+                          placeholder={authMode === 'register' ? 'Min 15 characters' : 'Enter your password'}
                           value={authForm.password}
                           onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
                           className={`w-full px-3 py-2 pr-10 rounded-xl border font-mono ${isDark ? 'bg-slate-800 border-slate-700 text-slate-200' : 'bg-slate-100 border-slate-300 text-slate-900'}`}

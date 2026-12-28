@@ -488,6 +488,18 @@ describe('CCK Coherence, Navigation & Integration Repair Regression Suite', () =
     const agent = (await agtRes.json()) as { agent_id: string };
     const { token: apiKey } = await mintProjectApiKey(BASE_URL, session.token, session.projectId, 'Modal SDK Key');
 
+    // Register verified fact + dependency precondition (required by fail-closed Action Gate P0-1)
+    await fetch(`${BASE_URL}/api/v1/facts`, {
+      method: 'POST',
+      headers: session.headers,
+      body: JSON.stringify({ entity_id: 'order:modal_1', field_name: 'status', value: 'paid', source: 'test_fixture' }),
+    });
+    await fetch(`${BASE_URL}/api/v1/dependencies`, {
+      method: 'POST',
+      headers: session.headers,
+      body: JSON.stringify({ project_id: session.projectId, action_capability: 'orders.refund', required_fact_entity: 'order:modal_1', required_fact_field: 'status' }),
+    });
+
     // Run real Python SDK call matching AgentPlaygroundModal snippet against live CCK server
     const pyScript = `
 from cck_sdk import CCKClient, AgentAction, AgentIdentity
@@ -531,6 +543,18 @@ print(f"PY_MODAL_OK:{verdict.receipt_id}")
     assert.equal(ctrcRes.status, 201);
     const contractA = (await ctrcRes.json()) as { contract_id: string };
 
+    // Register verified fact + dependency precondition for payment.charge (fail-closed P0-1)
+    await fetch(`${BASE_URL}/api/v1/facts`, {
+      method: 'POST',
+      headers: tenantA.headers,
+      body: JSON.stringify({ entity_id: 'order:cross-tenant-iso-1', field_name: 'status', value: 'authorized', source: 'test_fixture' }),
+    });
+    await fetch(`${BASE_URL}/api/v1/dependencies`, {
+      method: 'POST',
+      headers: tenantA.headers,
+      body: JSON.stringify({ project_id: tenantA.projectId, action_capability: 'payment.charge', required_fact_entity: 'order:cross-tenant-iso-1', required_fact_field: 'status' }),
+    });
+
     const settleRes = await fetch(`${BASE_URL}/api/v1/contracts/${contractA.contract_id}/execute`, {
       method: 'POST',
       headers: tenantA.headers,
@@ -568,7 +592,27 @@ print(f"PY_MODAL_OK:{verdict.receipt_id}")
     assert.equal(blockAJson.decision, 'BLOCK');
     assert.match(blockAJson.reason, /INV_NEVER_CHARGE_TWICE/);
 
-    // Tenant B MUST NOT be blocked by Tenant A's settlement or conflict
+    // Tenant B MUST NOT be blocked by Tenant A's settlement or conflict (with Tenant B's own valid preconditions)
+    await fetch(`${BASE_URL}/api/v1/facts`, {
+      method: 'POST',
+      headers: tenantB.headers,
+      body: JSON.stringify({ entity_id: 'order:cross-tenant-iso-1', field_name: 'status', value: 'authorized', source: 'test_fixture' }),
+    });
+    await fetch(`${BASE_URL}/api/v1/dependencies`, {
+      method: 'POST',
+      headers: tenantB.headers,
+      body: JSON.stringify({ project_id: tenantB.projectId, action_capability: 'payment.charge', required_fact_entity: 'order:cross-tenant-iso-1', required_fact_field: 'status' }),
+    });
+    await fetch(`${BASE_URL}/api/v1/facts`, {
+      method: 'POST',
+      headers: tenantB.headers,
+      body: JSON.stringify({ entity_id: 'order:cross-conflict-1', field_name: 'status', value: 'paid', source: 'test_fixture' }),
+    });
+    await fetch(`${BASE_URL}/api/v1/dependencies`, {
+      method: 'POST',
+      headers: tenantB.headers,
+      body: JSON.stringify({ project_id: tenantB.projectId, action_capability: 'orders.refund', required_fact_entity: 'order:cross-conflict-1', required_fact_field: 'status' }),
+    });
     const allowBSettleRes = await fetch(`${BASE_URL}/api/v1/gate/evaluate`, {
       method: 'POST',
       headers: tenantB.headers,

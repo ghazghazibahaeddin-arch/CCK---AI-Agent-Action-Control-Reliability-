@@ -24,6 +24,7 @@ class IdempotencyRecord(BaseModel):
 
     idempotency_key: str = Field(..., description="Unique client or system idempotency key")
     action_id: str = Field(..., description="Action identifier associated with this key")
+    payload_hash: str | None = Field(default=None, description="SHA-256 fingerprint of bound request payload")
     status: IdempotencyStatus = Field(
         default=IdempotencyStatus.PENDING,
         description="Attempt lifecycle state (PENDING, COMPLETED, FAILED, UNKNOWN_OUTCOME)",
@@ -53,21 +54,38 @@ class IdempotencyAdapter:
 
     def __init__(self, storage: StorageBackend | None = None) -> None:
         self.storage = storage
-        # In-memory fast cache and fallback
         self._records: dict[str, IdempotencyRecord] = {}
 
-    async def get_record(self, key: str) -> IdempotencyRecord | None:
-        """Fetch existing idempotency record by key."""
-        return self._records.get(key)
+    async def _persist(self, record: IdempotencyRecord) -> None:
+        self._records[record.idempotency_key] = record
+        if self.storage is not None and hasattr(self.storage, "save_idempotency_record"):
+            await self.storage.save_idempotency_record(record.model_dump(mode="json"))
 
-    async def start_attempt(self, key: str, action_id: str) -> IdempotencyRecord:
+    async def get_record(self, key: str) -> IdempotencyRecord | None:
+        """Fetch existing idempotency record by key (consulting storage when available)."""
+        if key in self._records:
+            return self._records[key]
+        if self.storage is not None and hasattr(self.storage, "get_idempotency_record"):
+            raw = await self.storage.get_idempotency_record(key)
+            if raw:
+                rec = raw if isinstance(raw, IdempotencyRecord) else IdempotencyRecord(**raw)
+                self._records[key] = rec
+                return rec
+        return None
+
+    async def start_attempt(self, key: str, action_id: str, payload_hash: str | None = None) -> IdempotencyRecord:
         """Register the start of an execution attempt.
 
         Raises:
-            IdempotencyConflictError: If the key is already in-flight (PENDING) or completed.
+            IdempotencyConflictError: If key is already bound to a different payload,
+                in-flight (PENDING), or has UNKNOWN_OUTCOME.
         """
         existing = await self.get_record(key)
         if existing is not None:
+            if payload_hash and existing.payload_hash and existing.payload_hash != payload_hash:
+                raise IdempotencyConflictError(
+                    f"Idempotency key '{key}' was already bound to a different request payload."
+                )
             if existing.status == IdempotencyStatus.COMPLETED:
                 return existing
             if existing.status == IdempotencyStatus.PENDING:
@@ -83,14 +101,15 @@ class IdempotencyAdapter:
         record = IdempotencyRecord(
             idempotency_key=key,
             action_id=action_id,
+            payload_hash=payload_hash,
             status=IdempotencyStatus.PENDING,
         )
-        self._records[key] = record
+        await self._persist(record)
         return record
 
     async def complete_attempt(self, key: str, result_data: dict[str, Any]) -> IdempotencyRecord:
         """Record successful execution and cache result for future duplicate calls."""
-        record = self._records.get(key)
+        record = await self.get_record(key)
         if record is None:
             record = IdempotencyRecord(
                 idempotency_key=key,
@@ -103,16 +122,12 @@ class IdempotencyAdapter:
                 "completed_at": datetime.now(timezone.utc),
             }
         )
-        self._records[key] = record
+        await self._persist(record)
         return record
 
     async def mark_unknown_outcome(self, key: str, error_msg: str) -> IdempotencyRecord:
-        """Mark attempt as UNKNOWN_OUTCOME when communication drops after dispatch.
-
-        Security Policy:
-        Do NOT automatically retry an unsafe action after an unknown execution outcome!
-        """
-        record = self._records.get(key)
+        """Mark attempt as UNKNOWN_OUTCOME when communication drops after dispatch."""
+        record = await self.get_record(key)
         if record is None:
             record = IdempotencyRecord(idempotency_key=key, action_id="unknown")
 
@@ -123,12 +138,12 @@ class IdempotencyAdapter:
                 "completed_at": datetime.now(timezone.utc),
             }
         )
-        self._records[key] = record
+        await self._persist(record)
         return record
 
     async def mark_failed(self, key: str, error_msg: str) -> IdempotencyRecord:
         """Mark attempt as FAILED before dispatch or upon clean external rejection."""
-        record = self._records.get(key)
+        record = await self.get_record(key)
         if record is None:
             record = IdempotencyRecord(idempotency_key=key, action_id="unknown")
 
@@ -139,5 +154,5 @@ class IdempotencyAdapter:
                 "completed_at": datetime.now(timezone.utc),
             }
         )
-        self._records[key] = record
+        await self._persist(record)
         return record

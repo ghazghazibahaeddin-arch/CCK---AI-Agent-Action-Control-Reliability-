@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { WhopClient, WhopEnvironment } from '@whop/sdk';
 import { unwrapWebhook, WebhookVerificationError } from '@whop/sdk/helpers';
+import { sanitizeAllowedOriginStrict } from '../server/audit_remediation_helpers.ts';
 
 export type PlanKey = 'free' | 'pro_monthly';
 export type PlanTier = 'free' | 'pro';
@@ -343,9 +344,29 @@ export function getWhopRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Whop
   };
 }
 
+let lastWhopProviderStatus: {
+  verified: 'UNKNOWN' | 'VERIFIED' | 'FAILED';
+  checkedAt?: string;
+  errorCode?: string;
+} = { verified: 'UNKNOWN' };
+
+export function recordWhopProviderOutcome(ok: boolean, errorCode?: string): void {
+  lastWhopProviderStatus = {
+    verified: ok ? 'VERIFIED' : 'FAILED',
+    checkedAt: new Date().toISOString(),
+    errorCode: ok ? undefined : errorCode,
+  };
+}
+
+export function resetWhopProviderStatus(): void {
+  lastWhopProviderStatus = { verified: 'UNKNOWN' };
+}
+
 export function getWhopConfigReadiness(config: WhopRuntimeConfig) {
   const monthly_plan_configured = Boolean(config.proMonthlyPlanId);
-  const checkout_ready = Boolean(config.companyApiKey && monthly_plan_configured);
+  const env_checkout_ready = Boolean(config.companyApiKey && monthly_plan_configured);
+  const provider_auth_failed = lastWhopProviderStatus.verified === 'FAILED' && lastWhopProviderStatus.errorCode === 'WHOP_AUTH_FAILED';
+  const checkout_ready = env_checkout_ready && !provider_auth_failed;
   const webhook_configured = Boolean(config.webhookSecret);
   const missing_env_vars: string[] = [];
   if (!config.companyApiKey) missing_env_vars.push('WHOP_API_KEY');
@@ -366,6 +387,9 @@ export function getWhopConfigReadiness(config: WhopRuntimeConfig) {
     webhook_configured,
     config_status,
     missing_env_vars,
+    provider_verified: lastWhopProviderStatus.verified,
+    ...(lastWhopProviderStatus.checkedAt ? { provider_last_checked_at: lastWhopProviderStatus.checkedAt } : {}),
+    ...(lastWhopProviderStatus.errorCode ? { provider_last_error: lastWhopProviderStatus.errorCode } : {}),
   };
 }
 
@@ -388,6 +412,7 @@ function formatWhopApiError(
   const envLabel = config.sandbox ? 'Whop Sandbox (sandbox-api.whop.com)' : 'Whop Production (api.whop.com)';
 
   if (httpStatus === 401 || /status code:\s*401|unauthorized|authentication failed/i.test(combined)) {
+    recordWhopProviderOutcome(false, 'WHOP_AUTH_FAILED');
     return {
       statusCode: 502,
       error: 'WHOP_AUTH_FAILED',
@@ -854,36 +879,7 @@ export async function createWhopCheckoutSession(params: {
   }
 
   const fallbackOrigin = (config.appUrl || 'http://localhost:3000').replace(/\/+$/, '');
-  let baseOrigin = fallbackOrigin;
-  if (originUrl) {
-    try {
-      const parsedOrigin = new URL(originUrl);
-      const configuredHost = (() => {
-        try {
-          return new URL(fallbackOrigin).hostname;
-        } catch {
-          return '';
-        }
-      })();
-      const isTrustedHostedOrigin =
-        parsedOrigin.protocol === 'https:' &&
-        (parsedOrigin.hostname === 'ai.studio' ||
-          parsedOrigin.hostname.endsWith('.ai.studio') ||
-          parsedOrigin.hostname.endsWith('.aistudio.google.com') ||
-          parsedOrigin.hostname.endsWith('.run.app'));
-      if (
-        (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:') &&
-        (parsedOrigin.hostname === 'localhost' ||
-          parsedOrigin.hostname === '127.0.0.1' ||
-          (configuredHost && parsedOrigin.hostname === configuredHost) ||
-          isTrustedHostedOrigin)
-      ) {
-        baseOrigin = parsedOrigin.origin;
-      }
-    } catch {
-      baseOrigin = fallbackOrigin;
-    }
-  }
+  const baseOrigin = sanitizeAllowedOriginStrict(originUrl, fallbackOrigin);
   const redirectUrl = `${baseOrigin}/?section=billing&checkout=success&plan=${planKey}`;
   const billingCycle = 'monthly' as const;
   const planDef = PLAN_CATALOG[planKey];
@@ -918,6 +914,7 @@ export async function createWhopCheckoutSession(params: {
         detail: 'Whop did not return a hosted purchase_url for this checkout configuration.',
       };
     }
+    recordWhopProviderOutcome(true);
 
     const now = new Date().toISOString();
     const attempt: CheckoutAttemptRecord = {
@@ -1103,21 +1100,12 @@ function resolvePlanKeyFromWebhook(
       '',
   ).trim();
 
-  if (whopPlanId && config.proMonthlyPlanId && whopPlanId === config.proMonthlyPlanId) {
-    return { planKey: 'pro_monthly', billingCycle: 'monthly', whopPlanId };
-  }
-  // If an explicit plan ID is configured on the server and an unrecognized plan ID is sent, reject Pro elevation.
-  const explicitEventPlanId = String(data.plan_id || planObj.id || data.variant_id || membership.variant_id || '').trim();
-  if (explicitEventPlanId && config.proMonthlyPlanId) {
+  if (!config.proMonthlyPlanId || !whopPlanId || whopPlanId !== config.proMonthlyPlanId) {
+    // Fail closed: never grant Pro unless WHOP_PRO_MONTHLY_PLAN_ID is configured and matches the event.
     return null;
   }
 
-  const metaPlan = String(metadata.cck_plan_key || memberMeta.cck_plan_key || '').trim();
-  if (metaPlan && metaPlan !== 'pro_monthly') {
-    return null;
-  }
-
-  return { planKey: 'pro_monthly', billingCycle: 'monthly', whopPlanId: whopPlanId || undefined };
+  return { planKey: 'pro_monthly', billingCycle: 'monthly', whopPlanId };
 }
 
 export const WEBHOOK_PROCESSING_STALE_LOCK_MS = 5 * 60 * 1000;
@@ -1238,11 +1226,15 @@ export async function verifyAndProcessWhopWebhook(params: {
   let tenantId = String(metadata.cck_tenant_id || memberMeta.cck_tenant_id || '').trim();
   let userId = String(metadata.cck_user_id || memberMeta.cck_user_id || '').trim();
 
-  if (!tenantId && checkoutId) {
+  if (checkoutId) {
     const attempt = store.checkoutAttempts.find((c) => c.checkout_id === checkoutId);
     if (attempt) {
-      tenantId = attempt.tenant_id;
-      if (!userId) userId = attempt.user_id;
+      if (tenantId && attempt.tenant_id && attempt.tenant_id !== tenantId) {
+        tenantId = '';
+      } else if (!tenantId) {
+        tenantId = attempt.tenant_id;
+        if (!userId) userId = attempt.user_id;
+      }
     }
   }
   if (!tenantId && membershipId) {
@@ -1430,9 +1422,10 @@ export async function verifyAndProcessWhopWebhook(params: {
   const currency = String(data.currency || 'USD').toUpperCase();
   const resolvedPlan = resolvePlanKeyFromWebhook(data, config, sub, currency);
   const rawExplicitAmount = data.total ?? data.final_amount ?? data.subtotal;
-  const amountRaw = Number(
-    rawExplicitAmount ?? (resolvedPlan ? PLAN_CATALOG[resolvedPlan.planKey].price_usd : 0),
-  );
+  const amountRaw =
+    rawExplicitAmount !== undefined && rawExplicitAmount !== null && String(rawExplicitAmount).trim() !== ''
+      ? Number(rawExplicitAmount)
+      : Number.NaN;
 
   const isElevationEvent =
     eventType === 'payment.succeeded' ||
@@ -1481,7 +1474,9 @@ export async function verifyAndProcessWhopWebhook(params: {
   let summary = `Processed Whop event ${eventType}`;
 
   if (eventType === 'payment.succeeded' || eventType === 'invoice.paid') {
-    if (!Number.isFinite(amountRaw) || amountRaw <= 0) {
+    const minUsdPrice = PLAN_CATALOG[effectivePlan.planKey]?.price_usd ?? PLAN_CATALOG.pro_monthly.price_usd;
+    const isUnderpaidUsd = currency === 'USD' && Number.isFinite(amountRaw) && amountRaw + 1e-6 < minUsdPrice;
+    if (!Number.isFinite(amountRaw) || amountRaw <= 0 || isUnderpaidUsd) {
       await recordProcessed('ignored_unrecognized_plan');
       store.billingHistory.unshift({
         history_id: `bh-${crypto.randomUUID().slice(0, 10)}`,
@@ -1500,7 +1495,9 @@ export async function verifyAndProcessWhopWebhook(params: {
         checkout_id: checkoutId || undefined,
         occurred_at: occurredAtIso,
         processed_at: processedAtIso,
-        summary: `Rejected ${eventType}: positive settled amount required before activating Pro.`,
+        summary: isUnderpaidUsd
+          ? `Rejected ${eventType}: underpaid amount ($${amountRaw} USD < required $${minUsdPrice} USD).`
+          : `Rejected ${eventType}: positive settled amount required before activating Pro.`,
       });
       return {
         ok: true,
@@ -1533,7 +1530,6 @@ export async function verifyAndProcessWhopWebhook(params: {
     const rawStatus = String(data.status || (eventType === 'membership.created' ? '' : 'active')).toLowerCase();
     const isCreatedNonActive =
       eventType === 'membership.created' &&
-      rawStatus !== '' &&
       rawStatus !== 'active' &&
       rawStatus !== 'trialing' &&
       rawStatus !== 'valid' &&
@@ -1834,7 +1830,7 @@ export async function reconcileWhopSubscription(params: {
     const remotePlanObj = (remote.plan && typeof remote.plan === 'object' ? remote.plan : {}) as Record<string, unknown>;
     const remotePlanId = String(remote.plan_id || remotePlanObj.id || remote.variant_id || '').trim();
     if (remoteStatus === 'active' || remoteStatus === 'trialing') {
-      if (remotePlanId && config.proMonthlyPlanId && remotePlanId !== config.proMonthlyPlanId) {
+      if (config.proMonthlyPlanId && remotePlanId !== config.proMonthlyPlanId) {
         return {
           ok: false,
           status: 'provider_error',
@@ -1843,7 +1839,7 @@ export async function reconcileWhopSubscription(params: {
           tenant_id: tenantId,
           subscription: sub,
           entitlements: getTenantEntitlements(store, tenantId),
-          detail: `Remote Whop membership plan (${remotePlanId}) does not match configured CCK Pro plan ID; refused entitlement elevation.`,
+          detail: `Remote Whop membership plan (${remotePlanId || 'missing'}) does not match configured CCK Pro plan ID; refused entitlement elevation.`,
         };
       }
       if (remoteCancelAtEnd && remotePeriodEnd && Date.parse(remotePeriodEnd) > Date.now()) {

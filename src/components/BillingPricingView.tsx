@@ -362,7 +362,8 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
       const res = await apiFetch('/api/v1/audits/compliance-bundle');
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        onNotification(err.detail || err.error || 'Signed Compliance Bundle requires CCK Pro ($19/mo).', 'error');
+        const proPrice = plans.find((p) => p.plan_key === 'pro_monthly')?.price_usd;
+        onNotification(err.detail || err.error || `Signed Compliance Bundle requires CCK Pro${proPrice !== undefined ? ` ($${proPrice}/mo)` : ''}.`, 'error');
         return;
       }
       const blob = await res.blob();
@@ -395,6 +396,9 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
   const freePlan = plans.find((p) => p.plan_key === 'free');
   const selectedProKey = 'pro_monthly' as const;
   const selectedProPlan = plans.find((p) => p.plan_key === selectedProKey);
+  const proPriceUsd = selectedProPlan?.price_usd;
+  const proPriceBadge = proPriceUsd !== undefined ? `$${proPriceUsd}` : '—';
+  const proPriceMonthly = proPriceUsd !== undefined ? `$${proPriceUsd}/mo` : 'monthly';
 
   const statusLabelMap: Record<string, { text: string; tone: string }> = {
     free_active: {
@@ -579,6 +583,8 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
       {/* Error / Config Notice */}
       {errorBanner && (
         <div
+          role="alert"
+          aria-live="assertive"
           className={`rounded-xl border p-4 text-xs space-y-2 ${
             isDark
               ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
@@ -688,7 +694,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
                 {entitlements?.is_pro ? 'Pro Monthly' : 'Free'}
               </span>
               <span className={`text-sm font-mono tabular-nums ${textMuted}`}>
-                {entitlements?.is_pro ? '$19 / month' : '$0 forever'}
+                {entitlements?.is_pro ? `${proPriceBadge} / month` : `$${freePlan?.price_usd ?? 0} forever`}
               </span>
             </div>
             <p className={`text-xs font-mono tabular-nums ${textMuted}`}>
@@ -824,7 +830,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
               </span>
             </div>
             <p className={`${isDark ? 'text-slate-300' : 'text-slate-700'} font-mono tabular-nums`}>
-              Plan: Pro Monthly ($19/month) • Session: {activeCheckoutSession.checkout_id}
+              Plan: {selectedProPlan?.name || 'Pro Monthly'} ({proPriceUsd !== undefined ? `$${proPriceUsd}/month` : 'monthly'}) • Session: {activeCheckoutSession.checkout_id}
             </p>
             <p className={textMuted}>
               Open the hosted Whop checkout page below to complete payment. Access unlocks automatically once Whop delivers the signed payment webhook.
@@ -966,7 +972,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
               </div>
 
               <div className="flex items-baseline space-x-2">
-                <span className="text-3xl font-bold font-mono tabular-nums">$19</span>
+                <span className="text-3xl font-bold font-mono tabular-nums">{proPriceBadge}</span>
                 <span className={`text-xs font-mono ${textMuted}`}>/ month</span>
               </div>
 
@@ -1006,7 +1012,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
                       : 'border-emerald-300 bg-emerald-50 text-emerald-800'
                   }`}
                 >
-                  Active Subscription ($19/mo)
+                  Active Subscription ({proPriceMonthly})
                 </button>
               ) : (
                 <button
@@ -1020,7 +1026,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
                       ? 'Creating Whop Checkout...'
                       : !checkoutReady
                         ? 'Checkout Unavailable (Config Required)'
-                        : 'Upgrade to Pro Monthly — $19/mo'}
+                        : `Upgrade to ${selectedProPlan?.name || 'Pro Monthly'} — ${proPriceMonthly}`}
                   </span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </button>
@@ -1043,7 +1049,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
                 <th className="px-5 py-2.5">Capability / Resource</th>
                 <th className="px-5 py-2.5">Your Usage</th>
                 <th className="px-5 py-2.5">Free ($0)</th>
-                <th className="px-5 py-2.5">Pro ($19/mo)</th>
+                <th className="px-5 py-2.5">Pro ({proPriceMonthly})</th>
               </tr>
             </thead>
             <tbody className={`divide-y ${borderSubtle}`}>

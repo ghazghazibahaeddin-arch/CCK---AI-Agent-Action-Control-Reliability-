@@ -111,15 +111,25 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return f"scrypt${salt}${dk}"
 
     def _verify_password(password: str, stored_hash: str) -> bool:
-        if stored_hash.startswith("scrypt$"):
-            parts = stored_hash.split("$")
-            if len(parts) != 3:
-                return False
-            _, salt, expected_hex = parts
-            actual_hex = hashlib.scrypt(password.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
-            return hmac.compare_digest(actual_hex, expected_hex)
-        legacy_hex = hashlib.sha256(password.encode()).hexdigest()
-        return hmac.compare_digest(legacy_hex, stored_hash)
+        if not stored_hash or not stored_hash.startswith("scrypt$"):
+            return False
+        parts = stored_hash.split("$")
+        if len(parts) != 3:
+            return False
+        _, salt, expected_hex = parts
+        actual_hex = hashlib.scrypt(password.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
+        return hmac.compare_digest(actual_hex, expected_hex)
+
+    def _require_auth(authorization: str | None, allowed_roles: set[str] | None = None) -> dict[str, Any]:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing Bearer authorization token")
+        token = authorization[7:].strip()
+        user_info = active_sessions.get(token)
+        if not user_info:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session token")
+        if allowed_roles and user_info.get("role") not in allowed_roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient role for this operation")
+        return user_info
 
     @app.get("/health", tags=["System"])
     async def health_check() -> dict[str, str]:
@@ -264,14 +274,16 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
             if existing:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username already registered")
 
-            safe_role = req.role if req.role in {"operator", "auditor", "viewer"} else "operator"
+            # Prevent mass assignment: self-registration never accepts caller-supplied tenant_id or privileged role.
+            safe_role = "operator"
+            server_tenant_id = f"tenant-{uuid4().hex[:12]}"
             new_user = {
                 "user_id": f"usr-{uuid4().hex[:8]}",
                 "username": req.username.strip(),
                 "password_hash": _hash_password(req.password),
                 "display_name": req.display_name.strip() or req.username.strip(),
                 "role": safe_role,
-                "tenant_id": req.tenant_id,
+                "tenant_id": server_tenant_id,
             }
             await cp.storage.save_user(new_user)
             token = f"cck_tok_{secrets.token_urlsafe(32)}"
@@ -418,15 +430,17 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
     # Facts & Evidence Registry
     # ---------------------------------------------------------
     @app.get("/api/v1/facts", tags=["Facts"])
-    async def list_facts() -> list[dict]:
-        """List all facts in the fact registry."""
+    async def list_facts(authorization: str | None = Header(default=None)) -> list[dict]:
+        """List all facts in the fact registry (auth required)."""
+        _require_auth(authorization)
         if hasattr(cp.storage, "list_all_facts"):
             return await cp.storage.list_all_facts()
         return []
 
     @app.post("/api/v1/facts", tags=["Facts"])
-    async def save_fact(payload: dict = Body(...)) -> dict:
-        """Create or update a fact in the fact registry."""
+    async def save_fact(payload: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Create or update a fact in the fact registry (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         entity_id = payload.get("entity_id")
         field_name = payload.get("field_name")
         if not entity_id or not isinstance(entity_id, str) or not field_name or not isinstance(field_name, str):
@@ -465,8 +479,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return fact.model_dump(mode="json")
 
     @app.post("/api/v1/facts/invalidate", tags=["Facts"])
-    async def invalidate_fact(payload: dict = Body(...)) -> dict:
-        """Simulate a trusted source update (e.g. order refunded) that invalidates an active fact."""
+    async def invalidate_fact(payload: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Invalidate an active fact from a verified source update (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         entity_id = payload.get("entity_id")
         field_name = payload.get("field_name")
         new_value = payload.get("new_value", "refunded")
@@ -501,15 +516,17 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return {"status": "invalidated", "fact": new_fact.model_dump(mode="json")}
 
     @app.get("/api/v1/evidence", tags=["Evidence"])
-    async def list_evidence() -> list[dict]:
-        """List all system-issued evidence records."""
+    async def list_evidence(authorization: str | None = Header(default=None)) -> list[dict]:
+        """List all system-issued evidence records (auth required)."""
+        _require_auth(authorization)
         if hasattr(cp.storage, "list_all_evidence"):
             return await cp.storage.list_all_evidence()
         return []
 
     @app.post("/api/v1/evidence", tags=["Evidence"])
-    async def create_evidence(payload: dict = Body(...)) -> dict:
-        """Mint a system-issued evidence record with SHA-256 payload hash."""
+    async def create_evidence(payload: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Mint a system-issued evidence record with SHA-256 payload hash (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         entity_id = payload.get("entity_id")
         field_name = payload.get("field_name")
         if not entity_id or not isinstance(entity_id, str) or not field_name or not isinstance(field_name, str):
@@ -540,15 +557,17 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
     # Dependencies Graph
     # ---------------------------------------------------------
     @app.get("/api/v1/dependencies", tags=["Dependencies"])
-    async def list_dependencies(project_id: str | None = None) -> list[dict]:
-        """List action-to-fact dependency graph specifications."""
+    async def list_dependencies(project_id: str | None = None, authorization: str | None = Header(default=None)) -> list[dict]:
+        """List action-to-fact dependency graph specifications (auth required)."""
+        _require_auth(authorization)
         if hasattr(cp.storage, "list_dependencies"):
             return await cp.storage.list_dependencies(project_id)
         return []
 
     @app.post("/api/v1/dependencies", tags=["Dependencies"])
-    async def create_dependency(payload: dict = Body(...)) -> dict:
-        """Register an action-to-fact dependency rule."""
+    async def create_dependency(payload: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Register an action-to-fact dependency rule (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         for required_key in ("action_capability", "required_fact_entity", "required_fact_field"):
             if not payload.get(required_key) or not isinstance(payload.get(required_key), str):
                 raise HTTPException(status_code=400, detail=f"Missing required '{required_key}'")
@@ -574,8 +593,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return dep
 
     @app.delete("/api/v1/dependencies/{dep_id}", tags=["Dependencies"])
-    async def delete_dependency(dep_id: str) -> dict:
-        """Remove an action dependency rule."""
+    async def delete_dependency(dep_id: str, authorization: str | None = Header(default=None)) -> dict:
+        """Remove an action dependency rule (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         if hasattr(cp.storage, "delete_dependency"):
             deleted = await cp.storage.delete_dependency(dep_id)
             if deleted:
@@ -586,15 +606,17 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
     # API Keys Management
     # ---------------------------------------------------------
     @app.get("/api/v1/projects/{project_id}/keys", tags=["Auth"])
-    async def list_project_api_keys(project_id: str) -> list[dict]:
-        """List active and revoked API keys for a project (secret hashes are concealed)."""
+    async def list_project_api_keys(project_id: str, authorization: str | None = Header(default=None)) -> list[dict]:
+        """List active and revoked API keys for a project (auth required)."""
+        _require_auth(authorization)
         if hasattr(cp.storage, "list_api_keys"):
             return await cp.storage.list_api_keys(project_id)
         return []
 
     @app.post("/api/v1/projects/{project_id}/keys", tags=["Auth"])
-    async def create_project_api_key(project_id: str, payload: dict = Body(...)) -> dict:
-        """Issue a new API key. The plaintext secret token is returned ONCE and never stored."""
+    async def create_project_api_key(project_id: str, payload: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Issue a new API key (auth required). The plaintext secret token is returned ONCE and never stored."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         name = payload.get("name", "Agent Service Key")
         key_id = f"key-{uuid4().hex[:8]}"
         secret_suffix = uuid4().hex
@@ -625,8 +647,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         }
 
     @app.delete("/api/v1/projects/{project_id}/keys/{key_id}", tags=["Auth"])
-    async def revoke_project_api_key(project_id: str, key_id: str) -> dict:
-        """Revoke an existing API key immediately."""
+    async def revoke_project_api_key(project_id: str, key_id: str, authorization: str | None = Header(default=None)) -> dict:
+        """Revoke an existing API key immediately (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         if hasattr(cp.storage, "revoke_api_key"):
             revoked = await cp.storage.revoke_api_key(key_id, project_id=project_id)
             if revoked:
@@ -661,8 +684,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return [rule.model_dump(mode="json") for rule in rules]
 
     @app.post("/api/v1/policies", tags=["Policies"])
-    async def create_policy(policy_data: dict = Body(...)) -> dict:
-        """Register or update a governance policy rule in SQLite storage."""
+    async def create_policy(policy_data: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Register or update a governance policy rule in SQLite storage (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         try:
             rule = PolicyRule(**policy_data)
             await cp.save_policy(rule)
@@ -671,8 +695,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid policy specification: {exc}") from exc
 
     @app.delete("/api/v1/policies/{rule_id}", tags=["Policies"])
-    async def delete_policy(rule_id: str) -> dict:
-        """Deactivate or remove a policy rule."""
+    async def delete_policy(rule_id: str, authorization: str | None = Header(default=None)) -> dict:
+        """Deactivate or remove a policy rule (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         pol = await cp.storage.get_policy(rule_id)
         if not pol:
             raise HTTPException(status_code=404, detail=f"Policy rule '{rule_id}' not found")
@@ -684,14 +709,16 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
     # Audits & Tamper-Evident Hash Chain
     # ---------------------------------------------------------
     @app.get("/api/v1/audits", tags=["Audit"])
-    async def list_audits(limit: int = 50, offset: int = 0) -> list[dict]:
-        """List chronological audit ledger entries."""
+    async def list_audits(limit: int = 50, offset: int = 0, authorization: str | None = Header(default=None)) -> list[dict]:
+        """List chronological audit ledger entries (auth required)."""
+        _require_auth(authorization)
         records = await cp.list_audits(limit=limit, offset=offset)
         return [r.model_dump(mode="json") for r in records]
 
     @app.get("/api/v1/audits/verify-chain", tags=["Audit"])
-    async def verify_audit_chain() -> dict:
-        """Verify cryptographic integrity of the audit hash chain."""
+    async def verify_audit_chain(authorization: str | None = Header(default=None)) -> dict:
+        """Verify cryptographic integrity of the audit hash chain (auth required)."""
+        _require_auth(authorization)
         audits = await cp.list_audits(limit=1000)
         chronological_audits = list(reversed(audits))
         is_valid = cp.audit_service.verify_chain_integrity(chronological_audits) if chronological_audits else True
@@ -730,8 +757,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return res
 
     @app.post("/api/v1/scenarios/run", tags=["Scenarios"])
-    async def run_scenarios(scenario_file: str | None = None) -> dict:
-        """Run all test scenarios or a specific scenario file via ScenarioRunner."""
+    async def run_scenarios(scenario_file: str | None = None, authorization: str | None = Header(default=None)) -> dict:
+        """Run all test scenarios or a specific scenario file via ScenarioRunner (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         scenarios_dir = Path("./scenarios").resolve()
         if scenario_file:
             path = (scenarios_dir / scenario_file).resolve()
@@ -755,8 +783,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
     # ---------------------------------------------------------
     @app.get("/api/v1/approvals", tags=["Approvals"])
     @app.get("/api/v1/approvals/pending", tags=["Approvals"])
-    async def list_approvals(status_filter: str | None = Query(default=None)) -> list[dict]:
-        """List actions in the human approval queue."""
+    async def list_approvals(status_filter: str | None = Query(default=None), authorization: str | None = Header(default=None)) -> list[dict]:
+        """List actions in the human approval queue (auth required)."""
+        _require_auth(authorization)
         if hasattr(cp.storage, "list_approvals"):
             return await cp.storage.list_approvals(status=status_filter)
         if hasattr(cp, "approval_workflow") and cp.approval_workflow:
@@ -765,10 +794,11 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         return []
 
     @app.post("/api/v1/approvals/{request_id}/resolve", tags=["Approvals"])
-    async def resolve_approval(request_id: str, payload: dict = Body(...)) -> dict:
-        """Approve or reject a pending human approval request."""
-        approved = payload.get("approved", True)
-        reviewer = payload.get("reviewer", payload.get("approver_role", "operator"))
+    async def resolve_approval(request_id: str, payload: dict = Body(...), authorization: str | None = Header(default=None)) -> dict:
+        """Approve or reject a pending human approval request (auth required)."""
+        user = _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner", "approver"})
+        approved = bool(payload.get("approved", False))
+        reviewer = user["username"]
         notes = payload.get("notes", "")
 
         if hasattr(cp.storage, "resolve_approval"):
@@ -879,8 +909,9 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         ]
 
     @app.post("/api/v1/connectors/{connector_id}/test", tags=["Connectors"])
-    async def test_connector(connector_id: str) -> dict:
-        """Execute an honest readiness probe on the specified connector."""
+    async def test_connector(connector_id: str, authorization: str | None = Header(default=None)) -> dict:
+        """Execute an honest readiness probe on the specified connector (auth required)."""
+        _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         import os
         start = time.time()
         checked_at = datetime.now(timezone.utc).isoformat()
@@ -933,20 +964,24 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
     # Tenancy & Cloud Projects Management
     # ---------------------------------------------------------
     @app.get("/api/v1/projects", tags=["Cloud"])
-    async def list_projects(tenant_id: str | None = None) -> list[dict]:
-        """List projects from persistent SQLite storage."""
+    async def list_projects(tenant_id: str | None = None, authorization: str | None = Header(default=None)) -> list[dict]:
+        """List projects scoped to authenticated tenant."""
+        user = _require_auth(authorization)
+        if tenant_id and tenant_id != user["tenant_id"]:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant project access prohibited")
         if hasattr(cp.storage, "list_projects"):
-            return await cp.storage.list_projects(tenant_id=tenant_id)
+            return await cp.storage.list_projects(tenant_id=user["tenant_id"])
         return []
 
     @app.post("/api/v1/projects", status_code=status.HTTP_201_CREATED, tags=["Cloud"])
-    async def create_project(req: ProjectCreateRequest) -> dict:
-        """Create a new project in persistent SQLite storage."""
+    async def create_project(req: ProjectCreateRequest, authorization: str | None = Header(default=None)) -> dict:
+        """Create a new project bound to authenticated tenant."""
+        user = _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
         if hasattr(cp.storage, "save_project"):
             new_proj = {
                 "project_id": f"proj-{uuid4().hex[:8]}",
                 "name": req.name,
-                "tenant_id": req.tenant_id,
+                "tenant_id": user["tenant_id"],
                 "description": req.description,
                 "connectors": req.connectors,
                 "rate_limit_per_minute": req.rate_limit_per_minute,
@@ -958,8 +993,13 @@ def create_app(control_plane: CCKControlPlane | None = None) -> FastAPI:
         raise HTTPException(status_code=500, detail="Project storage not available")
 
     @app.delete("/api/v1/projects/{project_id}", tags=["Cloud"])
-    async def delete_project(project_id: str) -> dict:
-        """Delete a project from persistent SQLite storage."""
+    async def delete_project(project_id: str, authorization: str | None = Header(default=None)) -> dict:
+        """Delete a project (auth required)."""
+        user = _require_auth(authorization, {"operator", "admin", "supervisor", "org_owner"})
+        if hasattr(cp.storage, "list_projects"):
+            owned = await cp.storage.list_projects(tenant_id=user["tenant_id"])
+            if not any(p.get("project_id") == project_id for p in owned):
+                raise HTTPException(status_code=404, detail="Project not found")
         if hasattr(cp.storage, "delete_project"):
             deleted = await cp.storage.delete_project(project_id)
             if not deleted:

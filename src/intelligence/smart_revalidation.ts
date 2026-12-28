@@ -181,9 +181,11 @@ export async function planAndExecuteSmartRevalidation(params: {
   // Gather refreshed payloads from either ChangeSource poller or inlineUpdates
   let fetchedItems: Array<{ entity_id: string; field_name: string; value: unknown; source_id?: string; changed_fields?: string[] }> = [];
   let sourceError: string | undefined = params.simulateSourceFailure;
+  let fromInlineUpdates = false;
 
   if (!sourceError && Array.isArray(params.inlineUpdates) && params.inlineUpdates.length > 0) {
     fetchedItems = params.inlineUpdates;
+    fromInlineUpdates = true;
   } else if (!sourceError && matchedSource) {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       plan.attempts += 1;
@@ -251,9 +253,9 @@ export async function planAndExecuteSmartRevalidation(params: {
       fieldName: f.field_name,
       value: match.value,
       sourceId: srcName,
-      sourceAuthority: 'TRUSTED',
+      sourceAuthority: fromInlineUpdates ? 'UNVERIFIED' : 'TRUSTED',
       observedAt: nowIso,
-      dataQuality: 0.9,
+      dataQuality: fromInlineUpdates ? 0.5 : 0.9,
       evidenceRef: `reval:${plan.plan_id}`,
     });
 

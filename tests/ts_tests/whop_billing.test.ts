@@ -632,7 +632,7 @@ test('Whop Config Readiness & 401 Diagnostics: Monthly plan marks checkout_ready
       webhookSecret: 'ws_secret',
       proMonthlyPlanId: 'plan_monthly_only',
       sandbox: true,
-      appUrl: 'http://localhost:3000',
+      appUrl: 'https://cck-ai-agent-action-control-reliability-platform.ai.studio',
     },
     tenantId: 'tenant_origin_test',
     userId: 'usr_origin',
@@ -710,6 +710,7 @@ test('Whop Webhook Hardening: Rejects unrecognized plan_id, non-USD formats clea
     timestamp: jpyTs.toISOString(),
     data: {
       id: 'pay_jpy_1',
+      plan_id: 'plan_cck_monthly',
       total: 2000,
       currency: 'JPY',
       metadata: { cck_tenant_id: 'tenant_whop_h2' },

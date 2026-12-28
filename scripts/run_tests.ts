@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -89,11 +89,21 @@ async function main(): Promise<void> {
 
   try {
     const exitCode = await new Promise<number>((resolve, reject) => {
+      const testFiles =
+        extraArgs.length > 0
+          ? extraArgs
+          : readdirSync(join(process.cwd(), 'tests/ts_tests'))
+              .filter((name) => name.endsWith('.test.ts'))
+              .sort()
+              .map((name) => join('tests/ts_tests', name));
+      if (testFiles.length === 0) {
+        return reject(new Error('No *.test.ts files found in tests/ts_tests'));
+      }
       const args = [
         'tsx',
         '--test',
         '--test-concurrency=1',
-        ...(extraArgs.length > 0 ? extraArgs : ['tests/ts_tests/*.test.ts']),
+        ...testFiles,
       ];
       const runner = spawn('npx', args, {
         cwd: process.cwd(),

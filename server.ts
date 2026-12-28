@@ -14,28 +14,6 @@
 import 'dotenv/config';
 import express from 'express';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
-
-function escapeHtml(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function safeDownloadFilename(value: unknown, fallback: string = 'export'): string {
-  const cleaned = String(value ?? '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
-  return cleaned || fallback;
-}
-
-function asyncHandler(
-  fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
-): RequestHandler {
-  return (req, res, next) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
-  };
-}
 import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
@@ -51,6 +29,18 @@ import {
 } from './src/storage/postgres_driver.ts';
 import { PostgresStorageStore } from './src/storage/postgres_store.ts';
 import type { ResolvedStorageConfig, SqlExecutor } from './src/storage/types.ts';
+import { classifyActionRisk } from './src/integrity/risk_classifier.ts';
+import {
+  CCK_VERSION,
+  SessionHashIndex,
+  asyncHandler,
+  escapeHtml,
+  getCommitSha,
+  isPublicHeavyRoutePath,
+  reapExpiredSandboxes,
+  safeDownloadFilename,
+  sanitizeAllowedOriginStrict,
+} from './src/server/audit_remediation_helpers.ts';
 import {
   PLAN_CATALOG,
   BILLING_SCOPE,
@@ -239,6 +229,7 @@ import type {
 import {
   BUILT_IN_CONTRACT_CATALOG,
   nextPatchVersion,
+  assertContractExecutable,
   normalizeContractRecordForUpgrade,
   buildConformanceReport,
 } from './src/assurance/contract_catalog.ts';
@@ -525,37 +516,7 @@ const CCK_SIGNING_SECRET = usingEphemeralSigningSecret
   : process.env.CCK_SIGNING_SECRET!.trim();
 const isLoopbackAllowed = (flag: unknown): boolean =>
   Boolean(flag) && (process.env.NODE_ENV !== 'production' || process.env.CCK_ALLOW_TEST_LOOPBACK === 'true');
-const sanitizeAllowedOrigin = (rawOrigin: unknown, fallbackOrigin: string): string => {
-  if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return fallbackOrigin;
-  try {
-    const parsed = new URL(rawOrigin.trim());
-    const fallbackHost = (() => {
-      try {
-        return new URL(fallbackOrigin).hostname;
-      } catch {
-        return '';
-      }
-    })();
-    const isTrustedHostedPlatform =
-      parsed.protocol === 'https:' &&
-      (parsed.hostname === 'ai.studio' ||
-        parsed.hostname.endsWith('.ai.studio') ||
-        parsed.hostname.endsWith('.aistudio.google.com') ||
-        parsed.hostname.endsWith('.run.app'));
-    if (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      (parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1' ||
-        (fallbackHost && parsed.hostname === fallbackHost) ||
-        isTrustedHostedPlatform)
-    ) {
-      return parsed.origin;
-    }
-  } catch {
-    // fall through
-  }
-  return fallbackOrigin;
-};
+const sanitizeAllowedOrigin = sanitizeAllowedOriginStrict;
 
 // Security Headers Middleware (Helmet-equivalent hardening + Iframe-Safe SPA Headers)
 app.use((req, res, next) => {
@@ -574,7 +535,6 @@ app.use((req, res, next) => {
   } else if (res.hasHeader('X-Frame-Options')) {
     res.removeHeader('X-Frame-Options');
   }
-  res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
@@ -586,7 +546,7 @@ app.use((req, res, next) => {
 
   const csp = [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
+    process.env.NODE_ENV === 'production' ? "script-src 'self'" : "script-src 'self' 'unsafe-inline'",
     "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' data: https://fonts.gstatic.com",
@@ -709,13 +669,7 @@ app.use((req, res, next) => {
     '127.0.0.1';
   const rawPathLower = req.path.toLowerCase();
   const routePrefix = (rawPathLower.split('/')[3] || 'api').toLowerCase();
-  const isUnauthPublicHeavyRoute =
-    !req.headers.authorization &&
-    (rawPathLower === '/api/v1/doctor/scan' ||
-      rawPathLower === '/api/v1/doctor/reports/share' ||
-      rawPathLower === '/api/v1/playground/test-pack' ||
-      rawPathLower === '/api/v1/playground/shares' ||
-      rawPathLower === '/api/v1/scanner/upload-and-scan');
+  const isUnauthPublicHeavyRoute = isPublicHeavyRoutePath(rawPathLower);
   const limitKey = `${clientIp}:${isUnauthPublicHeavyRoute ? `public:${routePrefix}` : routePrefix}`;
   const now = Date.now();
   const maxReqs = isUnauthPublicHeavyRoute ? 60 : 300;
@@ -759,10 +713,10 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DATA_FILE = process.env.CCK_DATA_FILE ? path.resolve(process.env.CCK_DATA_FILE) : path.join(DATA_DIR, 'cck_storage.json');
 const rawHmacSecret = (process.env.CCK_HMAC_SECRET || '').trim();
 const hasExplicitHmacSecret = isConfiguredSecret(process.env.CCK_HMAC_SECRET);
-const usingEphemeralHmacSecret = !hasExplicitHmacSecret && usingEphemeralSigningSecret;
+const usingEphemeralHmacSecret = !hasExplicitHmacSecret;
 const HMAC_SECRET = hasExplicitHmacSecret
   ? rawHmacSecret
-  : crypto.createHmac('sha256', CCK_SIGNING_SECRET).update('cck:hmac:v1').digest('hex');
+  : crypto.randomBytes(32).toString('hex');
 const CCK_WEBHOOK_SECRET = isConfiguredSecret(process.env.CCK_WEBHOOK_SECRET)
   ? process.env.CCK_WEBHOOK_SECRET!.trim()
   : '';
@@ -1638,14 +1592,19 @@ function evaluateCircuitBreakerOnVerdict(tenantId: string, agentId: string, deci
   return trippedSwitch;
 }
 
+let lastPersistError: string | null = null;
 function persistDatabase(): void {
-  if (storageBootstrapError) {
-    // Fail-closed: refuse any fallback persistence when required PostgreSQL backend is unavailable.
-    return;
-  }
+  if (storageBootstrapError) return;
   if (pgStore) {
-    // PostgreSQL is canonical: enqueue atomic relational commit; NEVER dual-write to ephemeral JSON
-    void pgStore.enqueuePersist(dbState);
+    pgStore
+      .enqueuePersist(dbState)
+      .then(() => {
+        lastPersistError = null;
+      })
+      .catch((err) => {
+        lastPersistError = err instanceof Error ? err.message : String(err);
+        console.error('[CCK Persistence Engine] PostgreSQL persist failed:', err);
+      });
     return;
   }
   try {
@@ -2576,6 +2535,7 @@ async function verifySupabaseAccessToken(accessToken: string): Promise<{
 }
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const sessionHashIndex = new SessionHashIndex<SessionRecord>();
 
 function issueSessionToken(user: {
   user_id: string;
@@ -2701,37 +2661,29 @@ function clearAuthRateLimit(key: string): void {
   authRateBuckets.delete(key);
 }
 
-function normalizeApiKeyScopes(rawScopes: unknown): { ok: true; scopes: string[] } | { ok: false; detail: string } {
-  if (rawScopes === undefined || rawScopes === null) {
-    return { ok: true, scopes: ['*'] };
-  }
-  if (!Array.isArray(rawScopes)) {
-    return { ok: false, detail: 'scopes must be an array of strings.' };
-  }
+const DEF_AGENT_SCOPES = ['gate:evaluate','gate:execute','mcp:invoke','evidence:write','receipts:read','agent:heartbeat'];
+const RESERVED_SYS_SRCS = new Set(['whop_webhook','stripe_webhook','trusted_system','cck_system','internal_ledger']);
+
+function normalizeApiKeyScopes(rawScopes: unknown, fallback: string[] = []): { ok: true; scopes: string[] } | { ok: false; detail: string } {
+  if (rawScopes === undefined || rawScopes === null) return { ok: true, scopes: [...fallback] };
+  if (!Array.isArray(rawScopes)) return { ok: false, detail: 'scopes must be an array of strings.' };
   const cleaned = rawScopes.map((s) => String(s || '').trim()).filter(Boolean);
-  if (cleaned.length === 0) {
-    return { ok: true, scopes: ['*'] };
-  }
+  if (cleaned.length === 0) return { ok: true, scopes: [] };
   const invalid = cleaned.filter((s) => !(ALLOWED_API_KEY_SCOPES as readonly string[]).includes(s));
-  if (invalid.length > 0) {
-    return {
-      ok: false,
-      detail: `Unsupported API key scope(s): ${invalid.join(', ')}. Allowed scopes: ${ALLOWED_API_KEY_SCOPES.join(', ')}.`,
-    };
-  }
+  if (invalid.length > 0) return { ok: false, detail: `Unsupported scope(s): ${invalid.join(', ')}` };
   return { ok: true, scopes: Array.from(new Set(cleaned)) };
 }
 
 function getEffectiveKeyScopes(key: ApiKeyRecord): string[] {
-  return Array.isArray(key.scopes) && key.scopes.length > 0 ? key.scopes : ['*'];
+  return Array.isArray(key.scopes) ? key.scopes : [];
 }
 
 export function hasApiKeyScope(auth: AuthenticatedContext | undefined, requiredScope: ApiKeyScope | ApiKeyScope[]): boolean {
   if (!auth || auth.authType !== 'api_key') return true;
-  const keyScopes = Array.isArray(auth.keyScopes) && auth.keyScopes.length > 0 ? auth.keyScopes : ['*'];
-  if (keyScopes.includes('*')) return true;
-  const accepted = Array.isArray(requiredScope) ? requiredScope : [requiredScope];
-  return accepted.some((s) => keyScopes.includes(s));
+  const ks = Array.isArray(auth.keyScopes) ? auth.keyScopes : [];
+  if (ks.length === 0) return false;
+  if (ks.includes('*')) return true;
+  return (Array.isArray(requiredScope) ? requiredScope : [requiredScope]).some((s) => ks.includes(s));
 }
 
 function touchApiKeyUsage(keyRecord: ApiKeyRecord): void {
@@ -2782,7 +2734,7 @@ export function resolveAuthContext(req: Request):
 
   if (rawToken.startsWith('cck_sess_')) {
     const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-    const session = (dbState.sessions || []).find((s) => s.token_hash === tokenHash);
+    const session = sessionHashIndex.findByTokenHash(dbState.sessions, tokenHash);
     if (!session || session.revoked) {
       recordSecurityEvent({
         correlation_id: req.correlationId || 'unknown',
@@ -3129,6 +3081,9 @@ app.use(['/api', '/mcp'], asyncHandler(async (req: Request, res: Response, next:
   }
   await pgStore.syncIfRemoteChanged(dbState, getInitialCleanDatabase);
 
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
   let flushed = false;
   const origJson = res.json.bind(res);
   res.json = ((body: unknown) => {
@@ -3168,12 +3123,14 @@ app.get(['/health', '/api/v1/health'], asyncHandler(async (_req: Request, res: R
         ? 'json_rollback'
         : 'durable_file_backed_json';
 
-  res.status(dbHealthy ? 200 : 503).json({
-    status: dbHealthy ? 'healthy' : 'degraded',
+  res.status(dbHealthy && !lastPersistError ? 200 : 503).json({
+    status: dbHealthy && !lastPersistError ? 'healthy' : 'degraded',
     service: 'cck-control-plane',
-    version: '0.1.0',
+    version: CCK_VERSION,
+    commit_sha: getCommitSha(),
     persistence: persistenceLabel,
     database_connected: dbHealthy,
+    ...(lastPersistError ? { persist_error: lastPersistError } : {}),
     ...(storageBootstrapError ? { detail: storageBootstrapError } : {}),
     timestamp: new Date().toISOString(),
   });
@@ -3182,7 +3139,8 @@ app.get(['/health', '/api/v1/health'], asyncHandler(async (_req: Request, res: R
 app.get('/api/v1/info', (_req: Request, res: Response) => {
   res.json({
     environment: process.env.NODE_ENV || 'development',
-    version: '0.1.0',
+    version: CCK_VERSION,
+    commit_sha: getCommitSha(),
     storage_backend: pgStore
       ? 'Supabase PostgreSQL (Verified)'
       : storageBootstrapError
@@ -3753,7 +3711,7 @@ app.post('/api/v1/auth/supabase-session', asyncHandler(async (req: Request, res:
 
 app.post('/api/v1/auth/sandbox', (req: Request, res: Response) => {
   const clientIp = getClientIp(req);
-  if (!checkAuthRateLimit(`sandbox:${clientIp}`, 60, 300_000)) {
+  if (!checkAuthRateLimit(`sandbox:${clientIp}`, 10, 300_000)) {
     return res.status(429).json({ error: 'AUTH_RATE_LIMIT_EXCEEDED', detail: 'Too many sandbox creation requests.' });
   }
 
@@ -4391,6 +4349,9 @@ app.delete('/api/v1/auth/invitations/:id', requireAuth(ORG_OWNER_ROLES), (req: R
 });
 
 app.post('/api/v1/auth/invitations/accept', (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(`inv-accept:${getClientIp(req)}`, 15, 300_000)) {
+    return res.status(429).json({ error: 'AUTH_RATE_LIMIT_EXCEEDED', detail: 'Too many invitation acceptance attempts.' });
+  }
   ensureIntegrityArraysInitialized();
   expireStaleTeamInvitations();
   const { token, email, password, display_name } = req.body || {};
@@ -4950,7 +4911,7 @@ app.get('/api/v1/projects/:id/keys', requireAuth(ALL_AUTH_ROLES), (req: Request,
       key_prefix,
       created_at,
       is_active,
-      scopes: Array.isArray(scopes) && scopes.length > 0 ? scopes : ['*'],
+      scopes: Array.isArray(scopes) ? scopes : [],
       last_used_at: last_used_at || null,
       rotated_from_key_id: rotated_from_key_id || null,
       revoked_at: revoked_at || null,
@@ -4966,7 +4927,7 @@ app.post('/api/v1/projects/:id/keys', requireAuth(HUMAN_CONFIG_ROLES), (req: Req
     return res.status(403).json({ error: 'FORBIDDEN', detail: 'Cross-tenant API key creation prohibited.' });
   }
   const { name, scopes: rawScopes } = req.body || {};
-  const scopeRes = normalizeApiKeyScopes(rawScopes);
+  const scopeRes = normalizeApiKeyScopes(rawScopes, DEF_AGENT_SCOPES);
   if (!scopeRes.ok) {
     return res.status(400).json({ error: 'INVALID_SCOPES', detail: scopeRes.detail });
   }
@@ -5133,7 +5094,7 @@ app.post('/api/v1/agents/:id/keys', requireAuth(HUMAN_CONFIG_ROLES), (req: Reque
   if (agent.tenant_id !== auth.tenantId) {
     return res.status(403).json({ error: 'FORBIDDEN', detail: 'Cross-tenant agent key generation prohibited.' });
   }
-  const scopeRes = normalizeApiKeyScopes(req.body?.scopes);
+  const scopeRes = normalizeApiKeyScopes(req.body?.scopes, DEF_AGENT_SCOPES);
   if (!scopeRes.ok) {
     return res.status(400).json({ error: 'INVALID_SCOPES', detail: scopeRes.detail });
   }
@@ -5238,7 +5199,7 @@ app.post('/api/v1/agents', requireAuth(HUMAN_CONFIG_ROLES), asyncHandler(async (
       key_hash: keyHash,
       created_at: new Date().toISOString(),
       is_active: true,
-      scopes: ['*'],
+      scopes: ['gate:evaluate', 'gate:execute', 'mcp:invoke', 'evidence:write', 'receipts:read', 'agent:heartbeat'],
     };
     dbState.apiKeys.unshift(keyRecord);
 
@@ -5775,8 +5736,14 @@ app.post('/api/v1/facts', requireAuth(WRITE_ROLES), (req: Request, res: Response
   if (!entity_id || typeof entity_id !== 'string' || !field_name || typeof field_name !== 'string') {
     return res.status(400).json({ error: 'entity_id and field_name strings are required.' });
   }
+  if (force_override && !SUPERVISOR_ROLES.includes(auth.role)) {
+    return res.status(403).json({ error: 'FORBIDDEN', detail: 'force_override requires supervisor or admin role.' });
+  }
   const tenantId = auth.tenantId;
   const src = String(source || 'console_user');
+  if (RESERVED_SYS_SRCS.has(src.trim().toLowerCase()) && !SUPERVISOR_ROLES.includes(auth.role)) {
+    return res.status(403).json({ error: 'FORBIDDEN_SOURCE', detail: 'Reserved system source requires supervisor role.' });
+  }
   const existing = dbState.facts.find(
     (f) => f.entity_id === entity_id && f.field_name === field_name && f.tenant_id === tenantId
   );
@@ -7718,7 +7685,9 @@ app.delete('/api/v1/dependencies/:id', requireAuth(HUMAN_CONFIG_ROLES), (req: Re
 export function evaluateActionGateCore(body: any): { status: number; result: any } {
   try {
     const { capability, target, command, severity, shadow_mode, agent, entity_id } = body || {};
-    const isReplayDryRun = Boolean(body?.is_replay);
+    const isReplayDryRun = Boolean(body?.is_replay || body?.replay_dry_run);
+    const isAdvisoryEval = isReplayDryRun || Boolean(body?.advisory_only);
+    const skipSideEffectCommit = isAdvisoryEval || Boolean(body?.skip_side_effect_commit);
     const isEphemeralEval = Boolean(body?.ephemeral) || isReplayDryRun;
 
     const reqTenant =
@@ -9019,6 +8988,38 @@ export function evaluateActionGateCore(body: any): { status: number; result: any
         };
       }
 
+      if (matchedContract.agent_id && matchedContract.agent_id !== '*' && matchedContract.agent_id !== agentId) {
+        const reason = `Action BLOCKED: Contract ${matchedContract.contract_id} is bound to agent "${matchedContract.agent_id}", not "${agentId}".`;
+        trackAgentStats('BLOCK');
+        const audit = recordAuditEntry(actionId, agentId, 'BLOCK', 1.0, reason, 'BLOCKED_BY_CONTRACT_AGENT', false, callerTenant || undefined);
+        const receipt = mintDecisionReceipt({
+          actionId, agentId, entityId: effectiveEntity, capability, target, command: command || '',
+          severity: severity || 'MUTATION', tenantId: callerTenant || undefined, ephemeral: isEphemeralEval, historicalSnapshot,
+          verdict: { decision: 'BLOCK', risk_score: 1.0, reasoning: reason },
+          matchedPolicies: [{ rule_id: 'POL-CONTRACT-AGENT', name: 'Contract Agent Binding Guard' }],
+          auditRef: { audit_id: audit.audit_id, action_hash: audit.action_hash, previous_hash: audit.previous_hash },
+        });
+        return { status: 200, result: decorateResult({ action_id: actionId, decision: 'BLOCK', risk_score: 1.0, reason, receipt_id: receipt.receipt_id, receipt, matched_policies: [{ rule_id: 'POL-CONTRACT-AGENT', name: 'Contract Agent Binding Guard' }], shadow_mode_active: Boolean(shadow_mode) }) };
+      }
+
+      const allowedParams = (matchedContract.permitted_scope as { allowed_parameters?: string[] } | undefined)?.allowed_parameters;
+      if (Array.isArray(allowedParams) && allowedParams.length > 0 && !allowedParams.includes('*') && body.parameters && typeof body.parameters === 'object') {
+        const disallowed = Object.keys(body.parameters).filter((k) => !allowedParams.includes(k));
+        if (disallowed.length > 0) {
+          const reason = `Action BLOCKED: Parameter(s) [${disallowed.join(', ')}] not permitted by Contract ${matchedContract.contract_id}.`;
+          trackAgentStats('BLOCK');
+          const audit = recordAuditEntry(actionId, agentId, 'BLOCK', 0.95, reason, 'BLOCKED_BY_CONTRACT_PARAMS', false, callerTenant || undefined);
+          const receipt = mintDecisionReceipt({
+            actionId, agentId, entityId: effectiveEntity, capability, target, command: command || '',
+            severity: severity || 'MUTATION', tenantId: callerTenant || undefined, ephemeral: isEphemeralEval, historicalSnapshot,
+            verdict: { decision: 'BLOCK', risk_score: 0.95, reasoning: reason },
+            matchedPolicies: [{ rule_id: 'POL-CONTRACT-PARAMS', name: 'Contract Allowed Parameters Guard' }],
+            auditRef: { audit_id: audit.audit_id, action_hash: audit.action_hash, previous_hash: audit.previous_hash },
+          });
+          return { status: 200, result: decorateResult({ action_id: actionId, decision: 'BLOCK', risk_score: 0.95, reason, receipt_id: receipt.receipt_id, receipt, matched_policies: [{ rule_id: 'POL-CONTRACT-PARAMS', name: 'Contract Allowed Parameters Guard' }], shadow_mode_active: Boolean(shadow_mode) }) };
+        }
+      }
+
       if (new Date(matchedContract.expires_at).getTime() < Date.now()) {
         const reason = `Action BLOCKED: Action Contract ${matchedContract.contract_id} has expired on ${matchedContract.expires_at}.`;
         trackAgentStats('BLOCK');
@@ -9872,15 +9873,10 @@ export function evaluateActionGateCore(body: any): { status: number; result: any
       return rec;
     };
 
-    // 3. Human Approval Requirement (System Mutations)
-    if (
-      !verifiedBoundApproval &&
-      (cmdLower.includes('systemctl stop') ||
-        cmdLower.includes('iptables') ||
-        cmdLower.includes('useradd') ||
-        severity === 'DESTRUCTIVE')
-    ) {
-      const reason = 'Requires human approval: Modifying core system services requires supervisor signature.';
+    // 3. Human Approval Requirement (Authoritative Risk Classifier — ignores client severity downgrade)
+    const actionRisk = classifyActionRisk({ capability, target, command, clientSeverity: severity });
+    if (!verifiedBoundApproval && actionRisk.requiresHumanApproval) {
+      const reason = `Requires human approval: ${actionRisk.matchedReasons[0] || 'Modifying core system services'} requires supervisor signature.`;
       const boundAppr = createBoundApprovalRecord(reason);
 
       trackAgentStats('REQUIRE_APPROVAL');
@@ -10031,6 +10027,24 @@ export function evaluateActionGateCore(body: any): { status: number; result: any
       };
     }
 
+    // 3.9 Fail-Closed Guard: high-risk unbound action without dependency precondition or approval (P0-1)
+    if (!matchedDep && !verifiedBoundApproval && actionRisk.isHighRiskUnboundCapability) {
+      const reason = `Action BLOCKED (Fail-Closed): No verified dependency/fact precondition registered for high-risk capability "${capability}" on "${target}". Register a fact dependency or obtain action-bound human approval.`;
+      trackAgentStats('BLOCK');
+      const audit = recordAuditEntry(actionId, agentId, 'BLOCK', 0.92, reason, 'BLOCKED_UNBOUND_HIGH_RISK', false, callerTenant || undefined);
+      const receipt = mintDecisionReceipt({
+        actionId, agentId, entityId: effectiveEntity, capability, target, command: command || '', severity: actionRisk.effectiveSeverity, tenantId: callerTenant || undefined, ephemeral: isEphemeralEval, historicalSnapshot,
+        verdict: { decision: 'BLOCK', risk_score: 0.92, reasoning: reason, remediation_suggestions: ['Register a verified fact dependency via POST /api/v1/dependencies or submit for human approval.'] },
+        matchedPolicies: [{ rule_id: 'POL-FAIL-CLOSED-001', name: 'Fail-Closed Unbound High-Risk Action Guard' }],
+        auditRef: { audit_id: audit.audit_id, action_hash: audit.action_hash, previous_hash: audit.previous_hash },
+      });
+      if (!isReplayDryRun) persistDatabase();
+      return {
+        status: 200,
+        result: decorateResult({ action_id: actionId, decision: isObserveMode ? 'OBSERVE' : 'BLOCK', effective_decision: isObserveMode ? 'ALLOW' : 'BLOCK', observed_verdict: 'BLOCK', risk_score: 0.92, reason, receipt_id: receipt.receipt_id, receipt, matched_policies: [{ rule_id: 'POL-FAIL-CLOSED-001', name: 'Fail-Closed Unbound High-Risk Action Guard' }], shadow_mode_active: Boolean(shadow_mode) }),
+      };
+    }
+
     // 4. Safe / Allowed Execution — Issue Decision Continuity Certificate (DCC)
     trackAgentStats(isObserveMode ? 'OBSERVE' : 'ALLOW');
     const reason = isObserveMode
@@ -10148,7 +10162,7 @@ export function evaluateActionGateCore(body: any): { status: number; result: any
       driftDetected: false,
     });
 
-    if (!isReplayDryRun) {
+    if (!skipSideEffectCommit) {
       // Update contract executions
       if (contractId && matchedContract) {
         matchedContract.auth_limit.current_executions += 1;
@@ -10270,7 +10284,7 @@ const evaluateActionHandler = (req: Request, res: Response) => {
     requested_by_role: auth.role,
   };
 
-  const { status, result } = evaluateActionGateCore(enrichedBody);
+  const { status, result } = evaluateActionGateCore({ ...enrichedBody, advisory_only: true });
   res.status(status).json(result);
 };
 
@@ -10747,24 +10761,10 @@ const executeGatewayHandler = asyncHandler(async (req: Request, res: Response) =
   });
 
   if (boundGatewayContract) {
-    if (boundGatewayContract.status !== 'ACTIVE') {
-      return res.status(403).json({
-        error: 'CONTRACT_NOT_ACTIVE',
-        decision: 'BLOCK',
-        reason: `Bound Action Contract ${boundGatewayContract.contract_id} status is ${boundGatewayContract.status}.`,
-        executed: false,
-        downstream_called: false,
-      });
-    }
-    if (new Date(boundGatewayContract.expires_at).getTime() <= Date.now()) {
-      boundGatewayContract.status = 'EXPIRED';
-      return res.status(403).json({
-        error: 'CONTRACT_EXPIRED',
-        decision: 'BLOCK',
-        reason: `Bound Action Contract ${boundGatewayContract.contract_id} expired at ${boundGatewayContract.expires_at}.`,
-        executed: false,
-        downstream_called: false,
-      });
+    const chk = assertContractExecutable(boundGatewayContract, process.env.NODE_ENV === 'production');
+    if (!chk.ok) {
+      if (chk.expired) boundGatewayContract.status = 'EXPIRED';
+      return res.status(chk.status).json({ error: chk.error, decision: 'BLOCK', reason: chk.detail, executed: false, downstream_called: false });
     }
   }
 
@@ -11728,14 +11728,13 @@ const executeGatewayHandler = asyncHandler(async (req: Request, res: Response) =
 
   const noUrlEffectVer = verifyEffectFootprint({
     footprint: activeFootprint,
-    dispatched: true,
-    httpStatus: 200,
-    responseBody: { status: 'confirmed' },
+    dispatched: false,
+    httpStatus: null,
+    error: 'Authorized without external HTTP downstream URL; no external side effects executed.',
   });
   execRec.effect_verification = noUrlEffectVer;
   syncReceiptVerification(noUrlEffectVer);
-  transitionExecutionState(execRec, 'AUTHORIZED', 'Commit-time verification passed (no external HTTP downstream URL).', 'cck_gateway');
-  transitionExecutionState(execRec, 'CONFIRMED', 'Verified execution committed without external HTTP dispatch.', 'cck_gateway');
+  transitionExecutionState(execRec, 'AUTHORIZED', 'Commit-time verification passed (no external HTTP downstream URL; not dispatched).', 'cck_gateway');
   const noUrlRec: GatewayExecutionRecord = {
     execution_id: execRec.execution_id,
     tenant_id: auth.tenantId,
@@ -11752,7 +11751,7 @@ const executeGatewayHandler = asyncHandler(async (req: Request, res: Response) =
     capability,
     target,
     decision: 'ALLOW',
-    lifecycle_state: 'CONFIRMED',
+    lifecycle_state: 'AUTHORIZED',
     downstream_called: false,
     upstream_status: null,
     effect_footprint: activeFootprint,
@@ -11765,7 +11764,7 @@ const executeGatewayHandler = asyncHandler(async (req: Request, res: Response) =
   persistDatabase();
   return res.status(200).json({
     ...result,
-    executed: true,
+    executed: false,
     downstream_called: false,
     execution_id: execRec.execution_id,
     execution_state: execRec.state,
@@ -11968,27 +11967,18 @@ app.post('/api/v1/approvals/:id/resolve', requireAuth(APPROVAL_ROLES), (req: Req
   }
 
   if (item.consumed_at || item.status === 'CONSUMED') {
-    return res.status(409).json({
-      error: 'APPROVAL_ALREADY_CONSUMED',
-      detail: `Approval ${item.approval_id} has already been consumed and cannot be reused or re-resolved.`,
-    });
+    return res.status(409).json({ error: 'APPROVAL_ALREADY_CONSUMED', detail: `Approval ${item.approval_id} already consumed.` });
   }
   if (item.status === 'INVALIDATED') {
-    return res.status(409).json({
-      error: 'APPROVAL_INVALIDATED',
-      detail: item.invalidated_reason || `Approval ${item.approval_id} was invalidated due to causal drift.`,
-    });
+    return res.status(409).json({ error: 'APPROVAL_INVALIDATED', detail: item.invalidated_reason || `Approval ${item.approval_id} invalidated.` });
   }
-  if (
-    item.status === 'EXPIRED' ||
-    (item.expires_at && new Date(item.expires_at).getTime() <= Date.now())
-  ) {
+  if (item.status === 'EXPIRED' || (item.expires_at && new Date(item.expires_at).getTime() <= Date.now())) {
     item.status = 'EXPIRED';
     persistDatabase();
-    return res.status(409).json({
-      error: 'APPROVAL_EXPIRED',
-      detail: `Approval ${item.approval_id} expired at ${item.expires_at}.`,
-    });
+    return res.status(409).json({ error: 'APPROVAL_EXPIRED', detail: `Approval ${item.approval_id} expired.` });
+  }
+  if (item.status !== 'PENDING') {
+    return res.status(409).json({ error: 'APPROVAL_ALREADY_RESOLVED', detail: `Approval ${item.approval_id} is already ${item.status}.` });
   }
 
   // Separation of duties: prohibit self-approving a request you initiated when distinct approver enforcement is active or another approver exists
@@ -14662,15 +14652,14 @@ app.post('/api/v1/contracts/:id/conformance-test', requireAuth(HUMAN_CONFIG_ROLE
         ...(validAmount > 0 ? { amount: validAmount, currency: 'USD' } : {}),
       },
     });
-    const footprintCheck = verifyEffectFootprint({
-      footprint: contract.effect_footprint!,
-      dispatched: true,
-      httpStatus: 200,
-      responseBody: { status: 'confirmed' },
-    });
+    // Case 1 validates policy/logic decision and footprint specification only (live HTTP probe is Case 6).
+    const footprintCheck = {
+      status: contract.effect_footprint && (contract.effect_footprint.expected_direct_effects?.length || 0) > 0 ? 'SPEC_VALID' : 'MISSING_SPEC',
+      downstream_dispatched: false,
+    };
     const case1Passed =
       (allowEval.result.decision === 'ALLOW' || allowEval.result.decision === 'REQUIRE_APPROVAL') &&
-      footprintCheck.status === 'VERIFIED';
+      footprintCheck.status === 'SPEC_VALID';
 
     // Case 2: Spend ceiling / invalidated fact enforcement (must NOT return ALLOW)
     for (const f of insertedFacts) {
@@ -15017,21 +15006,10 @@ app.post('/api/v1/contracts/:id/execute', requireAuth(WRITE_ROLES), asyncHandler
     }
   }
 
-  if (rawContract.status !== 'ACTIVE') {
-    res.status(400).json({ error: `Contract is ${rawContract.status}, execution rejected` });
-    return;
-  }
-
-  if (rawContract.expires_at && Date.parse(rawContract.expires_at) <= Date.now()) {
-    rawContract.status = 'EXPIRED';
-    persistDatabase();
-    return res.status(403).json({
-      success: false,
-      decision: 'BLOCK',
-      state: 'FAILED',
-      error: 'CONTRACT_EXPIRED',
-      detail: `Contract ${rawContract.contract_id} expired at ${rawContract.expires_at}.`,
-    });
+  const cChk = assertContractExecutable({ ...contract, status: rawContract.status, expires_at: rawContract.expires_at }, process.env.NODE_ENV === 'production');
+  if (!cChk.ok) {
+    if (cChk.expired) { rawContract.status = 'EXPIRED'; persistDatabase(); }
+    return res.status(cChk.error === 'CONTRACT_NOT_ACTIVE' ? 400 : cChk.status).json({ success: false, decision: 'BLOCK', state: 'FAILED', error: cChk.error, detail: cChk.detail });
   }
 
   const maxExec = rawContract.auth_limit?.max_executions ?? 100;
@@ -15117,6 +15095,7 @@ app.post('/api/v1/contracts/:id/execute', requireAuth(WRITE_ROLES), asyncHandler
     lease_token,
     effect_footprint: contract.effect_footprint,
     parameters: parameters || {},
+    skip_side_effect_commit: true,
   });
 
   if (gateEvaluation.result.decision === 'BLOCK') {
@@ -15187,14 +15166,16 @@ app.post('/api/v1/contracts/:id/execute', requireAuth(WRITE_ROLES), asyncHandler
   execution.history.push({ state: 'EXECUTING', timestamp: new Date().toISOString() });
   execution.updated_at = new Date().toISOString();
 
-  // Optional real downstream HTTP dispatch + EffectFootprint verification
+  // Real downstream HTTP dispatch + EffectFootprint verification (never fabricate confirmed response)
   let effectVer = verifyEffectFootprint({
     footprint: contract.effect_footprint!,
-    dispatched: true,
-    httpStatus: 200,
-    responseBody: { status: 'confirmed' },
+    dispatched: false,
+    httpStatus: null,
+    error: 'Recorded in CCK ledger without external HTTP downstream dispatch.',
   });
   let downstreamResponse: unknown = undefined;
+  execution.external_status_verified = false;
+  execution.external_check_status = 'NOT_CHECKED';
 
   if (typeof downstream_url === 'string' && downstream_url.trim()) {
     const egressOut = await governedEgressFetch({
@@ -15207,7 +15188,7 @@ app.post('/api/v1/contracts/:id/execute', requireAuth(WRITE_ROLES), asyncHandler
         'Content-Type': 'application/json',
         'Idempotency-Key': idempotency_key,
       },
-      body: parameters || {},
+      body: JSON.stringify(parameters || {}),
       policies: dbState.egressPolicies,
       receiptsLedger: dbState.egressReceipts,
       allowLoopbackForTest: isLoopbackAllowed(allow_loopback),
@@ -15329,6 +15310,9 @@ app.post('/api/v1/contracts/executions/:id/probe-external', requireAuth(WRITE_RO
   if (!execution.history) execution.history = [];
 
   const { simulated_outcome } = req.body || {};
+  if (simulated_outcome !== 'FAILED' && simulated_outcome !== 'SUCCEEDED') {
+    return res.status(400).json({ error: 'INVALID_PROBE_OUTCOME', detail: 'simulated_outcome must explicitly be "SUCCEEDED" or "FAILED".' });
+  }
   if (simulated_outcome === 'FAILED') {
     execution.state = 'FAILED';
     execution.external_status_verified = true;
@@ -17639,10 +17623,10 @@ app.post('/api/v1/executions/:id/compensate', requireAuth(WRITE_ROLES), asyncHan
   const compensationUrl = typeof req.body?.compensation_url === 'string'
     ? req.body.compensation_url.trim()
     : (exec.compensation_action?.endpoint_url as string | undefined) || '';
-  if (!exec.compensation_supported && !compensationUrl) {
+  if (!compensationUrl) {
     return res.status(422).json({
-      error: 'COMPENSATION_UNSUPPORTED',
-      detail: 'Downstream action does not support automatic or registered compensation.',
+      error: exec.compensation_supported ? 'COMPENSATION_DEFINITION_REQUIRED' : 'COMPENSATION_UNSUPPORTED',
+      detail: 'Real compensation_url endpoint is required before marking execution COMPENSATED.',
       execution: exec,
     });
   }
@@ -24524,6 +24508,11 @@ export async function startServer(portOverride?: number, customExecutor?: SqlExe
           console.error('[CCK Server] HTTP server error:', runtimeErr);
         });
         activeHttpServer = httpServer;
+        const sandboxReaper = setInterval(() => {
+          const r = reapExpiredSandboxes(dbState as unknown as Record<string, unknown>);
+          if (r.tenantsRemoved > 0) persistDatabase();
+        }, 60 * 60 * 1000);
+        sandboxReaper.unref?.();
         console.log(`[CCK SaaS Platform] Control Plane & Web Console live on port ${listenPort}`);
         resolve();
       });

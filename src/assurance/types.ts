@@ -67,6 +67,7 @@ export interface ActionContractRecord {
   published_to_catalog?: boolean;
   conformance_status?: 'UNVERIFIED' | 'VERIFIED' | 'FAILED';
   conformance_report?: ContractConformanceReport;
+  contract_digest?: string;
   status: 'ACTIVE' | 'EXPIRED' | 'REVOKED';
   created_at: string;
   updated_at?: string;

@@ -127,11 +127,19 @@ export function evaluateDataFlowGuard(params: {
   classifications: DataClassificationRule[];
   policies: DataFlowPolicyRecord[];
   explicitSensitivityLabels?: string[];
+  sourceScope?: string;
 }): DataFlowEvaluationResult {
   const nowIso = new Date().toISOString();
   const dest = (params.destination || 'unknown').trim();
+  const sourceScope = (params.sourceScope || '*').trim().toLowerCase();
   const tenantClassifications = params.classifications.filter((c) => c.tenant_id === params.tenantId);
-  const activePolicies = params.policies.filter((p) => p.is_active && p.tenant_id === params.tenantId);
+  const activePolicies = params.policies.filter((p) => {
+    if (!p.is_active || p.tenant_id !== params.tenantId) return false;
+    const ps = (p.source_scope || '*').trim().toLowerCase();
+    if (ps === '*' || sourceScope === '*') return true;
+    if (ps.endsWith('*')) return sourceScope.startsWith(ps.slice(0, -1));
+    return ps === sourceScope;
+  });
 
   const detectedFields: DataFlowEvaluationResult['detected_fields'] = [];
   const labelSet = new Set<string>(params.explicitSensitivityLabels || []);
@@ -140,6 +148,26 @@ export function evaluateDataFlowGuard(params: {
   const upgradeTier = (t: DataSensitivityTier) => {
     if (TIER_RANK[t] > TIER_RANK[highestTier]) highestTier = t;
   };
+
+  for (const rawLabel of params.explicitSensitivityLabels || []) {
+    const u = String(rawLabel || '').toUpperCase();
+    if (
+      u.includes('RESTRICTED') ||
+      u.includes('SECRET') ||
+      u.includes('CREDENTIAL') ||
+      u.includes('TOKEN') ||
+      u.includes('PHI') ||
+      u.includes('PCI') ||
+      u.includes('SSN') ||
+      u.includes('GOV')
+    ) {
+      upgradeTier('RESTRICTED');
+    } else if (u.includes('CONFIDENTIAL') || u.includes('PII')) {
+      upgradeTier('CONFIDENTIAL');
+    } else if (u.includes('INTERNAL')) {
+      upgradeTier('INTERNAL');
+    }
+  }
 
   // Match active flow policies targeting this destination
   const blockedPolicy = activePolicies.find((p) => p.blocked_destinations.some((bd) => matchesDestinationPattern(bd, dest)));
@@ -171,8 +199,17 @@ export function evaluateDataFlowGuard(params: {
   const maxAllowedTier: DataSensitivityTier = effectivePolicy ? effectivePolicy.max_allowed_tier : 'CONFIDENTIAL';
   const redactionMode = effectivePolicy ? effectivePolicy.redaction_mode : 'MASK';
 
-  let hardBlock = Boolean(blockedPolicy && blockedPolicy.redaction_mode === 'BLOCK');
+  // Any explicitly blocked destination MUST hard-block regardless of redaction_mode.
+  let hardBlock = Boolean(blockedPolicy);
   let blockReason = blockedPolicy ? `Destination "${dest}" is explicitly blocked by Data Flow Policy "${blockedPolicy.name}".` : '';
+  const labelHighestTier = highestTier as DataSensitivityTier;
+  if (!hardBlock && TIER_RANK[labelHighestTier] > TIER_RANK[maxAllowedTier]) {
+    const labelExceedsRestricted = labelHighestTier === 'RESTRICTED' && TIER_RANK[maxAllowedTier] < TIER_RANK.RESTRICTED;
+    if (redactionMode === 'BLOCK' || (labelExceedsRestricted && (!effectivePolicy || effectivePolicy.block_unclassified_sensitive))) {
+      hardBlock = true;
+      blockReason = `Data Flow BLOCKED: Explicit sensitivity label tier ${highestTier} exceeds max allowed tier ${maxAllowedTier} for destination "${dest}".`;
+    }
+  }
 
   const inspectAndTransform = (node: unknown, currentPath: string): unknown => {
     if (node === null || node === undefined) return node;
@@ -205,24 +242,25 @@ export function evaluateDataFlowGuard(params: {
           typeof val === 'string' && CREDENTIAL_VALUE_PATTERNS.some((rx) => rx.test(val.trim()));
 
         if (customRule || builtinRule || valLooksLikeCredential) {
-          const tier: DataSensitivityTier = customRule
-            ? customRule.tier
-            : valLooksLikeCredential
-            ? 'RESTRICTED'
-            : builtinRule!.tier;
-          const label = customRule
-            ? customRule.label
-            : valLooksLikeCredential
-            ? 'SECRET_VALUE_DETECTED'
-            : builtinRule!.label;
-          const category = customRule
-            ? customRule.value_categories[0]
-            : valLooksLikeCredential
-            ? 'CREDENTIAL'
-            : builtinRule!.category;
+          // Strictest-wins: custom rules can elevate sensitivity, never downgrade built-in secrets/PII.
+          const candidates: Array<{ tier: DataSensitivityTier; label: string; category: DataFlowEvaluationResult['detected_fields'][number]['category'] }> = [];
+          if (customRule) {
+            candidates.push({ tier: customRule.tier, label: customRule.label, category: customRule.value_categories[0] });
+          }
+          if (valLooksLikeCredential) {
+            candidates.push({ tier: 'RESTRICTED', label: 'SECRET_VALUE_DETECTED', category: 'CREDENTIAL' });
+          }
+          if (builtinRule) {
+            candidates.push({ tier: builtinRule.tier, label: builtinRule.label, category: builtinRule.category });
+          }
+          candidates.sort((a, b) => TIER_RANK[b.tier] - TIER_RANK[a.tier]);
+          const winner = candidates[0];
+          const tier = winner.tier;
+          const label = winner.label;
+          const category = winner.category;
 
           upgradeTier(tier);
-          labelSet.add(label);
+          for (const c of candidates) labelSet.add(c.label);
 
           // Unclassified credential / RESTRICTED field check
           const exceedsPolicyTier = TIER_RANK[tier] > TIER_RANK[maxAllowedTier];

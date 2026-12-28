@@ -5,6 +5,8 @@ and persistent multi-tenant operations.
 """
 
 
+import os
+
 from cck.contracts.action import AgentAction
 from cck.contracts.audit import AuditRecord
 from cck.contracts.entity import Entity
@@ -17,12 +19,17 @@ from cck.storage.base import StorageBackend
 
 
 class PostgreSQLStorageBackend(StorageBackend):
-    """PostgreSQL storage backend with high-performance persistent connection management."""
+    """In-memory test double for PostgreSQLStorageBackend (NO real PostgreSQL driver attached).
+
+    Fails closed in production/staging environments. For production PostgreSQL persistence,
+    use the primary Node.js control plane (`server.ts` + `src/storage/postgres_store.ts`).
+    """
+
+    is_in_memory_test_double = True
 
     def __init__(self, dsn: str = "postgresql://cck:cck@localhost:5432/cck") -> None:
         self.dsn = dsn
         self._connected = False
-        # Memory-backed repository for isolated test environments when live PG container is unattached
         self._actions: dict[str, AgentAction] = {}
         self._policies: dict[str, PolicyRule] = {}
         self._audits: list[AuditRecord] = []
@@ -32,9 +39,18 @@ class PostgreSQLStorageBackend(StorageBackend):
         self._journal: list[JournalEntry] = []
 
     async def initialize(self) -> None:
-        """Initialize PostgreSQL connection pools and ensure schema migration tables exist."""
+        """Fail closed in production/staging; allow only isolated dev/test usage."""
+        env = (os.getenv("CCK_ENV") or os.getenv("ENVIRONMENT") or os.getenv("NODE_ENV") or "").strip().lower()
+        if env in {"production", "prod", "staging"}:
+            raise RuntimeError(
+                "PostgreSQLStorageBackend (Python) is an in-memory test double with no live PostgreSQL driver "
+                "and is disabled in production/staging. Use the primary Node.js PostgreSQL backend (server.ts)."
+            )
         self._connected = True
-        logger.info("PostgreSQLStorageBackend initialized with DSN [%s]", self.dsn.split("@")[-1])
+        logger.warning(
+            "PostgreSQLStorageBackend initialized in IN-MEMORY TEST-DOUBLE mode only (no real PG connection to %s)",
+            self.dsn.split("@")[-1],
+        )
 
     async def close(self) -> None:
         """Close connection pools."""

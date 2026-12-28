@@ -20,15 +20,25 @@ import type {
   SecretAccessAuditRecord,
 } from './types.ts';
 
-// Runtime broker wrapping key derived once per process (or from CCK_BROKER_MASTER_KEY)
-const PROCESS_BROKER_KEY = crypto
-  .createHash('sha256')
-  .update(process.env.CCK_BROKER_MASTER_KEY || process.env.CCK_SIGNING_SECRET || crypto.randomBytes(32).toString('hex'))
-  .digest();
+// Runtime broker wrapping key: fail closed in production if neither CCK_BROKER_MASTER_KEY nor CCK_SIGNING_SECRET is configured.
+let cachedEphemeralDevKey: Buffer | null = null;
+function getBrokerMasterKey(): Buffer {
+  const configured = process.env.CCK_BROKER_MASTER_KEY || process.env.CCK_SIGNING_SECRET;
+  if (configured && configured.trim().length > 0) {
+    return crypto.createHash('sha256').update(configured).digest();
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Secret Broker FAIL-CLOSED: CCK_BROKER_MASTER_KEY or CCK_SIGNING_SECRET must be set in production.');
+  }
+  if (!cachedEphemeralDevKey) {
+    cachedEphemeralDevKey = crypto.createHash('sha256').update(crypto.randomBytes(32).toString('hex')).digest();
+  }
+  return cachedEphemeralDevKey;
+}
 
 function encryptSecretValue(plaintext: string): RegisteredSecretRecord['encrypted_envelope'] {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', PROCESS_BROKER_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getBrokerMasterKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return {
@@ -43,7 +53,7 @@ function decryptSecretValue(env: RegisteredSecretRecord['encrypted_envelope']): 
   const iv = Buffer.from(env.iv_b64, 'base64');
   const authTag = Buffer.from(env.auth_tag_b64, 'base64');
   const ciphertext = Buffer.from(env.ciphertext_b64, 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', PROCESS_BROKER_KEY, iv);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', getBrokerMasterKey(), iv);
   decipher.setAuthTag(authTag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
 }
@@ -116,7 +126,7 @@ export function registerVaultSecret(params: {
     provider: params.provider || 'generic-oauth-token',
     allowed_tools: params.allowedTools,
     allowed_scopes: params.allowedScopes,
-    allowed_resources: params.allowedResources && params.allowedResources.length > 0 ? params.allowedResources : ['*'],
+    allowed_resources: Array.isArray(params.allowedResources) ? params.allowedResources : [],
     encrypted_envelope: envelope,
     fingerprint_prefix: prefix,
     version: 1,
@@ -252,6 +262,11 @@ export function resolveEphemeralLeaseForExecution(params: {
   leaseId: string;
   tenantId: string;
   toolId: string;
+  principalId?: string;
+  agentId?: string;
+  sessionId?: string;
+  requestedScope?: string;
+  resourceScope?: string;
   invocationId?: string;
 }): { ok: true; secretValue: string; secretRef: string } | { ok: false; reason: string } {
   const nowMs = Date.now();
@@ -265,8 +280,23 @@ export function resolveEphemeralLeaseForExecution(params: {
   if (lease.tool_id !== params.toolId) {
     return { ok: false, reason: `Lease bound to tool "${lease.tool_id}", rejected for "${params.toolId}".` };
   }
-  if (lease.invocation_id && params.invocationId && lease.invocation_id !== params.invocationId) {
-    return { ok: false, reason: `Lease bound to invocation "${lease.invocation_id}", rejected for "${params.invocationId}".` };
+  if (params.principalId && lease.principal_id !== params.principalId) {
+    return { ok: false, reason: `Lease bound to principal "${lease.principal_id}", rejected for "${params.principalId}".` };
+  }
+  if (params.agentId && lease.agent_id !== params.agentId) {
+    return { ok: false, reason: `Lease bound to agent "${lease.agent_id}", rejected for "${params.agentId}".` };
+  }
+  if (params.sessionId && lease.session_id !== params.sessionId) {
+    return { ok: false, reason: `Lease bound to session "${lease.session_id}", rejected for "${params.sessionId}".` };
+  }
+  if (params.requestedScope && !matchesScopePattern(lease.requested_scope, params.requestedScope)) {
+    return { ok: false, reason: `Lease bound to scope "${lease.requested_scope}", rejected for "${params.requestedScope}".` };
+  }
+  if (params.resourceScope && !matchesScopePattern(lease.resource_scope, params.resourceScope)) {
+    return { ok: false, reason: `Lease bound to resource "${lease.resource_scope}", rejected for "${params.resourceScope}".` };
+  }
+  if (lease.invocation_id && lease.invocation_id !== params.invocationId) {
+    return { ok: false, reason: `Lease bound to invocation "${lease.invocation_id}", rejected for "${params.invocationId || 'missing'}".` };
   }
   if (lease.revoked) {
     return { ok: false, reason: `Ephemeral lease "${params.leaseId}" has been revoked (${lease.revoke_reason || 'revoked'}).` };

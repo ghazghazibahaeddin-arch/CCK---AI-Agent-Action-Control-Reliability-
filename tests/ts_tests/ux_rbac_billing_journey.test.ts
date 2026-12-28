@@ -297,6 +297,7 @@ test('Isolated Server with Whop Config: Signed Webhook Pro Upgrade, Full 7-Role 
       data: {
         id: 'pay_rbac_1',
         membership_id: 'mem_rbac_1',
+        plan_id: 'plan_sandbox_monthly_19',
         total: 19,
         currency: 'usd',
         metadata: {

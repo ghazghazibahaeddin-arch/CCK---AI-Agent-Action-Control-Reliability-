@@ -61,16 +61,32 @@ class AuditService:
 
     @staticmethod
     def verify_chain_integrity(records: list[AuditRecord]) -> bool:
-        """Verify that the cryptographic hash chain is unbroken.
+        """Verify that the cryptographic hash chain is unbroken from genesis.
 
         Records must be provided in ascending chronological order.
         """
-        if not records or len(records) <= 1:
+        if not records:
             return True
+
+        genesis = records[0]
+        if genesis.previous_hash not in (None, "", "0" * 64):
+            return False
+        if not isinstance(genesis.action_hash, str) or len(genesis.action_hash) != 64:
+            return False
+        try:
+            int(genesis.action_hash, 16)
+        except ValueError:
+            return False
 
         for i in range(1, len(records)):
             current = records[i]
             prev = records[i - 1]
+            if not isinstance(current.action_hash, str) or len(current.action_hash) != 64:
+                return False
+            try:
+                int(current.action_hash, 16)
+            except ValueError:
+                return False
             if current.previous_hash != prev.action_hash:
                 return False
 

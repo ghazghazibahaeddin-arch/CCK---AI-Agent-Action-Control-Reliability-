@@ -20,7 +20,7 @@ class ReadResult(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc),
         description="UTC timestamp of the observation",
     )
-    is_trusted: bool = Field(default=True, description="Whether the data source is authenticated and verified")
+    is_trusted: bool = Field(default=False, description="Whether the data source is authenticated and verified (fail-closed default)")
     exists: bool = Field(default=True, description="Whether the entity was found in the external system")
     raw_response: Any = Field(default=None, description="Exact raw reading for Evidence creation")
 

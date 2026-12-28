@@ -19,6 +19,8 @@
 
 import crypto from 'crypto';
 import dns from 'dns/promises';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import type { EgressDecisionReceipt, NetworkEgressPolicyRecord } from './types.ts';
 
@@ -174,6 +176,7 @@ export async function evaluateNetworkEgress(params: {
   allowLoopbackForTest?: boolean;
   redirectHops?: string[];
   dnsResolverOverride?: (hostname: string) => Promise<string[]>;
+  isProduction?: boolean;
 }): Promise<{ allowed: boolean; receipt: EgressDecisionReceipt; policy?: NetworkEgressPolicyRecord }> {
   const nowIso = new Date().toISOString();
   const method = (params.method || 'POST').toUpperCase();
@@ -253,8 +256,14 @@ export async function evaluateNetworkEgress(params: {
       return blockWith(`Egress BLOCKED: HTTP method "${method}" not in allowed method_policy [${matchedPolicy.method_policy.join(', ')}].`);
     }
     const effectiveAllowLoopback = Boolean(params.allowLoopbackForTest || matchedPolicy.ip_rules.allow_loopback_for_test);
+    const isProd = params.isProduction ?? process.env.NODE_ENV === 'production';
+    const isLocalTestHost = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+    if (isProd && protocol === 'http' && matchedPolicy.destination_risk_policy?.require_tls_in_prod !== false) {
+      if (!(effectiveAllowLoopback && isLocalTestHost)) {
+        return blockWith(`Egress BLOCKED: Cleartext HTTP prohibited in production (require_tls_in_prod=true) by policy ${matchedPolicy.egress_policy_id}.`);
+      }
+    }
     if (!matchedPolicy.protocol_rules.includes(protocol as 'https' | 'http')) {
-      const isLocalTestHost = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
       if (!(effectiveAllowLoopback && isLocalTestHost && protocol === 'http')) {
         return blockWith(`Egress BLOCKED: Protocol "${protocol}" prohibited by egress policy ${matchedPolicy.egress_policy_id}.`);
       }
@@ -352,8 +361,101 @@ export async function evaluateNetworkEgress(params: {
   return { allowed: true, receipt: allowReceipt, policy: matchedPolicy };
 }
 
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-api-key',
+  'x-auth-token',
+]);
+
+function stripSensitiveHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const cleaned: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase())) cleaned[k] = v;
+  }
+  return cleaned;
+}
+
+const MAX_EGRESS_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+function pinnedEgressRequest(params: {
+  url: string;
+  pinnedIp: string;
+  method: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal: AbortSignal;
+}): Promise<Response> {
+  const parsed = new URL(params.url);
+  const isHttps = parsed.protocol === 'https:';
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  const family = net.isIP(params.pinnedIp) === 6 ? 6 : 4;
+  const mod = isHttps ? https : http;
+
+  return new Promise<Response>((resolve, reject) => {
+    const reqHeaders: Record<string, string> = { ...(params.headers || {}) };
+    if (params.body !== undefined && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = String(Buffer.byteLength(params.body, 'utf8'));
+    }
+
+    const req = mod.request(
+      {
+        protocol: parsed.protocol,
+        hostname,
+        port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: params.method,
+        headers: reqHeaders,
+        signal: params.signal,
+        ...(isHttps && net.isIP(hostname) === 0 ? { servername: hostname } : {}),
+        lookup: (_host, opts, cb) => {
+          if (opts && (opts as { all?: boolean }).all) {
+            cb(null, [{ address: params.pinnedIp, family }] as unknown as string, family);
+          } else {
+            cb(null, params.pinnedIp, family);
+          }
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_EGRESS_RESPONSE_BYTES) {
+            req.destroy(new Error(`Egress response exceeded max size of ${MAX_EGRESS_RESPONSE_BYTES} bytes.`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('error', reject);
+        res.on('end', () => {
+          const status = res.statusCode || 502;
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) headers.append(k, item);
+            } else if (typeof v === 'string') {
+              headers.set(k, v);
+            }
+          }
+          const isNullBody = status === 204 || status === 205 || status === 304 || status === 101;
+          const buf = isNullBody ? null : new Uint8Array(Buffer.concat(chunks));
+          resolve(new Response(buf, { status, statusText: res.statusMessage || '', headers }));
+        });
+      },
+    );
+
+    req.on('error', reject);
+    if (params.body !== undefined) req.write(params.body);
+    req.end();
+  });
+}
+
 /**
- * Performs governed HTTP fetch through the Egress Controller with manual redirect inspection.
+ * Performs governed HTTP fetch through the Egress Controller with pinned-IP DNS rebinding
+ * protection, default timeout, and manual redirect inspection.
  */
 export async function governedEgressFetch(params: {
   tenantId: string;
@@ -367,6 +469,7 @@ export async function governedEgressFetch(params: {
   policies: NetworkEgressPolicyRecord[];
   receiptsLedger?: EgressDecisionReceipt[];
   allowLoopbackForTest?: boolean;
+  isProduction?: boolean;
 }): Promise<{
   ok: boolean;
   response?: Response;
@@ -374,18 +477,23 @@ export async function governedEgressFetch(params: {
   error?: string;
 }> {
   let currentUrl = params.url;
+  let currentHeaders = params.headers ? { ...params.headers } : undefined;
+  let currentMethod = (params.method || 'POST').toUpperCase();
+  let currentBody = params.body;
   const hops: string[] = [];
+  const effectiveSignal = params.signal || AbortSignal.timeout(10_000);
 
   const initialCheck = await evaluateNetworkEgress({
     tenantId: params.tenantId,
     toolId: params.toolId,
     agentId: params.agentId,
     url: currentUrl,
-    method: params.method,
+    method: currentMethod,
     policies: params.policies,
     receiptsLedger: params.receiptsLedger,
     allowLoopbackForTest: params.allowLoopbackForTest,
     redirectHops: hops,
+    isProduction: params.isProduction,
   });
 
   if (!initialCheck.allowed) {
@@ -396,15 +504,26 @@ export async function governedEgressFetch(params: {
     };
   }
 
+  let activeCheck = initialCheck;
   const maxRedirects = initialCheck.policy?.redirect_policy === 'VALIDATE_HOPS' ? initialCheck.policy.max_redirects : 0;
 
   for (let hopCount = 0; hopCount <= maxRedirects; hopCount++) {
-    const resp = await fetch(currentUrl, {
-      method: params.method || 'POST',
-      headers: params.headers,
-      body: params.body,
-      redirect: 'manual',
-      signal: params.signal,
+    const pinnedIp = activeCheck.receipt.resolved_ips[0];
+    if (!pinnedIp) {
+      return {
+        ok: false,
+        receipt: activeCheck.receipt,
+        error: 'Egress BLOCKED (Fail-Closed): Missing validated resolved IP for pinned request.',
+      };
+    }
+
+    const resp = await pinnedEgressRequest({
+      url: currentUrl,
+      pinnedIp,
+      method: currentMethod,
+      headers: currentHeaders,
+      body: currentBody,
+      signal: effectiveSignal,
     });
 
     if (resp.status >= 300 && resp.status < 400) {
@@ -412,7 +531,7 @@ export async function governedEgressFetch(params: {
       if (!location) {
         return {
           ok: false,
-          receipt: initialCheck.receipt,
+          receipt: activeCheck.receipt,
           error: `Egress BLOCKED: Upstream returned ${resp.status} redirect without valid Location header.`,
         };
       }
@@ -422,7 +541,7 @@ export async function governedEgressFetch(params: {
       } catch {
         return {
           ok: false,
-          receipt: initialCheck.receipt,
+          receipt: activeCheck.receipt,
           error: `Egress BLOCKED: Upstream returned invalid redirect Location "${location}".`,
         };
       }
@@ -440,7 +559,7 @@ export async function governedEgressFetch(params: {
           resolved_ips: [],
           port: parsedNext.port ? Number(parsedNext.port) : 0,
           protocol: parsedNext.protocol.replace(/:$/, ''),
-          method: params.method || 'POST',
+          method: currentMethod,
           redirect_hops: [...hops],
           decision: 'BLOCK',
           policy_id: initialCheck.policy?.egress_policy_id,
@@ -456,16 +575,26 @@ export async function governedEgressFetch(params: {
         };
       }
 
+      const prevOrigin = new URL(currentUrl).origin;
+      if (parsedNext.origin !== prevOrigin) {
+        currentHeaders = stripSensitiveHeaders(currentHeaders);
+      }
+      if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && currentMethod === 'POST')) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+      }
+
       const hopEval = await evaluateNetworkEgress({
         tenantId: params.tenantId,
         toolId: params.toolId,
         agentId: params.agentId,
         url: nextUrl,
-        method: params.method,
+        method: currentMethod,
         policies: params.policies,
         receiptsLedger: params.receiptsLedger,
         allowLoopbackForTest: params.allowLoopbackForTest,
         redirectHops: [...hops],
+        isProduction: params.isProduction,
       });
       if (!hopEval.allowed) {
         return {
@@ -474,16 +603,17 @@ export async function governedEgressFetch(params: {
           error: `Egress BLOCKED on redirect hop: ${hopEval.receipt.reason}`,
         };
       }
+      activeCheck = hopEval;
       currentUrl = nextUrl;
       continue;
     }
 
-    return { ok: true, response: resp, receipt: initialCheck.receipt };
+    return { ok: true, response: resp, receipt: activeCheck.receipt };
   }
 
   return {
     ok: false,
-    receipt: initialCheck.receipt,
+    receipt: activeCheck.receipt,
     error: 'Egress BLOCKED: Exceeded maximum validated redirect hops.',
   };
 }

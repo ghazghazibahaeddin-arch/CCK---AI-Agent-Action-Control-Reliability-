@@ -507,6 +507,22 @@ export async function executeThroughMcpGateway(params: {
       );
     }
 
+    if (
+      (params.toolId && candidateUpstream.tool_id !== params.toolId) ||
+      (params.toolName && candidateUpstream.tool_name !== params.toolName)
+    ) {
+      stages.push({
+        stage: 'UPSTREAM_REGISTRY',
+        status: 'FAIL',
+        detail: `Tool identity mismatch: caller requested tool_id="${params.toolId || ''}"/tool_name="${params.toolName || ''}" but upstream resolved to tool_id="${candidateUpstream.tool_id}"/tool_name="${candidateUpstream.tool_name}".`,
+      });
+      return finalizeBlocked(
+        'BLOCK',
+        `MCP Gateway BLOCKED: Mismatched tool_id and tool_name for upstream "${candidateUpstream.upstream_id}" (fail-closed).`,
+        { toolId: candidateUpstream.tool_id, capability: candidateUpstream.capability }
+      );
+    }
+
     if (candidateUpstream.tenant_id !== params.tenantId) {
       stages.push({
         stage: 'TENANT_ISOLATION',
@@ -545,7 +561,10 @@ export async function executeThroughMcpGateway(params: {
 
     // Stage 2: Tool Identity Fingerprint & Drift Policy (Features 9 & 10)
     const toolIdentity = params.deps.toolIdentities.find(
-      (t) => t.tenant_id === params.tenantId && (t.tool_id === effectiveToolId || t.name === params.toolName)
+      (t) =>
+        t.tenant_id === params.tenantId &&
+        t.tool_id === effectiveToolId &&
+        (!params.toolName || t.name === params.toolName || t.name === candidateUpstream.tool_name)
     );
     const driftRes = evaluateToolDriftPolicy({
       identity: toolIdentity,
@@ -949,6 +968,11 @@ export async function executeThroughMcpGateway(params: {
         leaseId: issuedLeaseId,
         tenantId: params.tenantId,
         toolId: effectiveToolId,
+        principalId: params.userId || params.agentId,
+        agentId: params.agentId,
+        sessionId: params.sessionId || traceId,
+        requestedScope: params.secretScope || params.requestedScopes?.[0] || effectiveCap,
+        resourceScope: params.target,
       });
       if (!resolved.ok) {
         activeContext.teardown('FAILED_CLEANED');
