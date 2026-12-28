@@ -741,9 +741,11 @@ export const SmartDashboardView: React.FC<SmartDashboardViewProps> = ({
           {summary && (
             <div className={`rounded-2xl border p-5 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs ${bgCard}`}>
               <div className={`p-3.5 rounded-xl border space-y-1 ${bgSubtle}`}>
-                <div className="font-mono text-[11px] font-bold">WHOP BILLING STATUS</div>
+                <div className="font-mono text-[11px] font-bold">BILLING &amp; PLANS</div>
                 <div className={`font-semibold ${summary.integrations.whop_checkout_ready ? 'text-emerald-400' : 'text-amber-400'}`}>
-                  {summary.integrations.whop_config_status} {summary.integrations.whop_sandbox ? '(Sandbox)' : '(Production)'}
+                  {summary.integrations.whop_checkout_ready
+                    ? summary.integrations.whop_sandbox ? 'Test Billing Active' : 'Active & Ready'
+                    : 'Unavailable — Setup Pending'}
                 </div>
                 {canGo('billing') && (
                   <button type="button" onClick={() => onNavigate('billing')} className="text-cyan-400 hover:underline font-medium">
@@ -756,8 +758,8 @@ export const SmartDashboardView: React.FC<SmartDashboardViewProps> = ({
                 <div className="font-mono text-[11px] font-bold">GITHUB APP &amp; PR IMPACT</div>
                 <div className={`font-semibold ${summary.integrations.github_app_ready ? 'text-emerald-400' : 'text-amber-400'}`}>
                   {summary.integrations.github_app_ready
-                    ? `READY (${summary.integrations.github_connections_count} repo connection(s))`
-                    : 'CONFIG_REQUIRED (Missing GitHub App JWT key/ID)'}
+                    ? `Connected (${summary.integrations.github_connections_count} repo connection(s))`
+                    : 'Not Connected Yet'}
                 </div>
                 {canGo('github_impact') && (
                   <button type="button" onClick={() => onNavigate('github_impact')} className="text-cyan-400 hover:underline font-medium">

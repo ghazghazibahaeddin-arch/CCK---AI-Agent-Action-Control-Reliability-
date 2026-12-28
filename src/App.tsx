@@ -1267,7 +1267,7 @@ export default function App() {
   // Authenticated Tenant Fetch Helper (Bearer Session Token)
   // -----------------------------------------------------------
   const authFetch = useCallback(
-    (url: string, init?: RequestInit) => {
+    async (url: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       if (!headers.has('Content-Type') && (!init?.method || init.method !== 'GET')) {
         headers.set('Content-Type', 'application/json');
@@ -1278,7 +1278,27 @@ export default function App() {
       if (!headers.has('Authorization') && currentUser.sessionToken) {
         headers.set('Authorization', `Bearer ${currentUser.sessionToken}`);
       }
-      return fetch(url, { ...init, credentials: 'include', headers });
+      const res = await fetch(url, { ...init, credentials: 'include', headers });
+      if (res.status === 402) {
+        const errData = (await res.clone().json().catch(() => ({}))) as {
+          error?: string;
+          detail?: string;
+          metric?: string;
+          feature?: string;
+        };
+        const label = errData.feature
+          ? `${errData.feature} (Pro)`
+          : errData.metric
+            ? `Free Plan Limit Reached`
+            : 'Plan Limit Reached';
+        setQuotaModal({
+          title: label,
+          message:
+            errData.detail ||
+            'You have reached your Free plan limit for this resource. Upgrade to Pro Monthly to unlock unlimited capacity.',
+        });
+      }
+      return res;
     },
     [currentUser.sessionToken]
   );
@@ -3325,7 +3345,7 @@ export default function App() {
         setPasswordChange({ currentPassword: '', newPassword: '' });
         setShowCurrentPassword(false);
         setShowNewPassword(false);
-        showNotification('Supabase account password updated.', 'success');
+        showNotification('Account password updated.', 'success');
         return;
       }
       const res = await authFetch('/api/v1/account/password/change', {
@@ -5623,7 +5643,7 @@ if (verdict.decision === 'ALLOW') {
                         {
                           num: 'L7',
                           title: 'Multi-Tenancy & Enterprise Cloud',
-                          desc: 'Tenant workspace boundaries and durable Supabase PostgreSQL persistence with Row-Level Security.',
+                          desc: 'Tenant workspace boundaries and durable cloud database persistence with row-level isolation.',
                         },
                       ].map((layer) => (
                         <div key={layer.num} className={`p-3.5 rounded-xl border ${bgSubtle} ${borderSubtle}`}>
@@ -7335,11 +7355,14 @@ if (verdict.decision === 'ALLOW') {
                           Full-History Rewrite Protection (Ed25519 Anchor): {chainVerify.history_rewrite_protection.protected_against_complete_history_rewrite ? 'VERIFIED' : 'UNANCHORED / FAILED'}
                         </span>
                         <span className="px-2 py-0.5 rounded border border-current/30">
-                          PostgreSQL Append-Only Triggers: {chainVerify.history_rewrite_protection.postgres_append_only_triggers ? 'ENFORCED' : 'LOCAL JSON MODE'}
+                          Database Append-Only Triggers: {chainVerify.history_rewrite_protection.postgres_append_only_triggers ? 'ENFORCED' : 'STANDALONE MODE'}
                         </span>
                       </div>
                       <p className="font-sans text-[11px] opacity-85 leading-relaxed">
-                        {chainVerify.history_rewrite_protection.trust_boundary}
+                        {chainVerify.history_rewrite_protection.trust_boundary
+                          .replace(/\bSupabase\s+PostgreSQL\b/gi, 'Cloud Database')
+                          .replace(/\bPostgreSQL\b/gi, 'Database')
+                          .replace(/\blocal\s+JSON\s+storage\b/gi, 'standalone storage')}
                       </p>
                     </div>
                   )}
@@ -7434,7 +7457,12 @@ if (verdict.decision === 'ALLOW') {
                 <div className={`p-4 rounded-xl border ${bgCard}`}>
                   <div className={textMuted}>Storage Engine</div>
                   <div className="text-xl font-bold text-cyan-500 mt-1">
-                    {systemStatus?.database || 'Pending'}
+                    {systemStatus?.database
+                      ? systemStatus.database
+                          .replace(/\bSupabase\s+PostgreSQL\b/gi, 'Cloud Database')
+                          .replace(/\bPostgreSQL\b/gi, 'Cloud Database')
+                          .replace(/\bLocal\s+JSON\s+Store\b/gi, 'Standalone Store')
+                      : 'Pending'}
                   </div>
                   <div className={`text-[10px] mt-0.5 ${textMuted}`}>
                     {systemStatus?.schema_version ? `Schema v${systemStatus.schema_version} active` : 'Persistence active'}
@@ -7457,7 +7485,7 @@ if (verdict.decision === 'ALLOW') {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
                   <h3 className="font-bold text-sm">Connectors & Execution Adapters</h3>
                   <span className={`text-[11px] font-mono ${textMuted}`}>
-                    Distinguishes CONNECTED, CONFIGURED, NOT_TESTED, DEGRADED, and CONFIG_REQUIRED
+                    Shows live status across connected workspace services and integrations
                   </span>
                 </div>
                 <div className="space-y-3">
@@ -7470,21 +7498,29 @@ if (verdict.decision === 'ALLOW') {
                         : c.status === 'NOT_TESTED'
                         ? 'bg-indigo-500/10 text-indigo-400 border border-indigo-500/20'
                         : 'bg-amber-500/10 text-amber-500 border border-amber-500/20';
+                    const cleanProviderText = (val: string) =>
+                      val
+                        .replace(/\bSupabase\s+PostgreSQL\b/gi, 'Cloud Database')
+                        .replace(/\bPostgreSQL\b/gi, 'Cloud Database')
+                        .replace(/\bSupabase\s+Auth\b/gi, 'Workspace Identity')
+                        .replace(/\bSupabase\b/gi, 'Cloud Provider')
+                        .replace(/\bsupabase_postgres\b/gi, 'primary_database')
+                        .replace(/\bsupabase_auth\b/gi, 'identity_service');
                     return (
                       <div key={c.connector_id} className={`p-4 rounded-xl border ${bgSubtle} ${borderSubtle} text-xs`}>
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
                           <div className="flex items-center space-x-2">
-                            <span className="font-bold text-sm">{c.name}</span>
-                            <span className={`font-mono text-xs ${textMuted}`}>({c.connector_id})</span>
+                            <span className="font-bold text-sm">{cleanProviderText(c.name)}</span>
+                            <span className={`font-mono text-xs ${textMuted}`}>({cleanProviderText(c.connector_id)})</span>
                           </div>
                           <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${badgeClass}`}>
                             {c.status}
                           </span>
                         </div>
-                        <p className={`text-xs ${textMuted} mb-2 leading-relaxed`}>{c.description}</p>
+                        <p className={`text-xs ${textMuted} mb-2 leading-relaxed`}>{cleanProviderText(c.description)}</p>
                         {c.check_detail && (
                           <div className={`text-[11px] font-mono mb-3 px-2.5 py-1.5 rounded-lg border ${borderSubtle} ${isDark ? 'bg-slate-900/70 text-slate-300' : 'bg-white text-slate-700'}`}>
-                            Probe Detail: {c.check_detail}
+                            Probe Detail: {cleanProviderText(c.check_detail)}
                             {c.checked_at ? ` • Checked: ${new Date(c.checked_at).toLocaleTimeString()}` : ''}
                           </div>
                         )}

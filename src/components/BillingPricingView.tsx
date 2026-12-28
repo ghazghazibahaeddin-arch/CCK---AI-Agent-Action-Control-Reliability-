@@ -171,6 +171,23 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
     };
   }, []);
 
+  const sanitizeBillingError = (raw?: string | null, fallback = 'Billing request failed.'): string => {
+    if (!raw || typeof raw !== 'string') return fallback;
+    if (/WHOP_[A-Z0-9_]+|env var|not configured on the server/i.test(raw)) {
+      if (/AUTH_FAILED|401|Authentication failed/i.test(raw)) {
+        return 'Checkout could not authenticate with the payment provider right now. Please try again shortly or contact support.';
+      }
+      if (/PLAN_NOT_CONFIGURED|PRO_MONTHLY_PLAN_ID/i.test(raw)) {
+        return 'This subscription plan is temporarily unavailable while billing finishes connecting.';
+      }
+      if (/WEBHOOK/i.test(raw)) {
+        return 'Payment verification is temporarily unavailable. Please contact support.';
+      }
+      return 'Online billing is temporarily unavailable. Please try again shortly or contact support.';
+    }
+    return raw;
+  };
+
   const toSafeExternalHref = (rawUrl?: string | null): string | null => {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
     try {
@@ -267,7 +284,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
       const res = await apiFetch('/api/v1/billing/reconcile', { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = data.detail || data.error || 'Could not sync subscription with Whop.';
+        const msg = sanitizeBillingError(data.detail || data.error, 'Could not sync subscription with Whop.');
         setErrorBanner(msg);
         onNotification(msg, 'error');
         return;
@@ -295,7 +312,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = data.detail || data.error || 'Checkout creation failed.';
+        const msg = sanitizeBillingError(data.detail || data.error, 'Checkout creation failed.');
         setErrorBanner(msg);
         onNotification(msg, 'error');
         return;
@@ -332,7 +349,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = data.detail || data.error || 'Failed to cancel subscription.';
+        const msg = sanitizeBillingError(data.detail || data.error, 'Failed to cancel subscription.');
         setErrorBanner(msg);
         onNotification(msg, 'error');
         return;
@@ -597,7 +614,8 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
           </div>
           {(errorBanner.includes('401') || errorBanner.toLowerCase().includes('authentication failed') || errorBanner.includes('WHOP_AUTH_FAILED')) && (
             <div className={`pl-6 text-[11px] leading-relaxed ${isDark ? 'text-rose-200/85' : 'text-rose-900/90'}`}>
-              <strong>How to fix environment mismatch:</strong> Whop Sandbox (<code className="font-mono">WHOP_SANDBOX=true</code>) requires a Company API Key &amp; Plan ID created on <code className="font-mono">sandbox.whop.com</code>. If your key &amp; plan come from your live <code className="font-mono">whop.com</code> dashboard, set <code className="font-mono">WHOP_SANDBOX=false</code> and republish.
+              Checkout could not authenticate with the payment provider right now. Please try again shortly or contact{' '}
+              <a href="mailto:bahaghazghazi@gmail.com" className="underline font-semibold">bahaghazghazi@gmail.com</a>.
             </div>
           )}
         </div>
@@ -619,23 +637,10 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
         <div className={`rounded-xl border p-3.5 text-xs flex items-start space-x-2.5 ${bgSubtle}`}>
           <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <div>
-              <span className="font-semibold">
-                {sandboxMode ? 'Whop Sandbox Checkout Readiness' : 'Whop Live Checkout Readiness'} · Status: {configStatus}
-              </span>
-            </div>
+            <div className="font-semibold">Online Billing Temporarily Unavailable</div>
             <div className={textMuted}>
-              {missingEnvVars.length > 0 ? (
-                <>
-                  Missing environment variables:{' '}
-                  <code className="font-mono text-amber-300">{missingEnvVars.join(', ')}</code>. Fail-closed protection prevents unverified upgrades.
-                </>
-              ) : (
-                <>
-                  Set <code className="font-mono">WHOP_API_KEY</code>, <code className="font-mono">WHOP_WEBHOOK_SECRET</code>, and{' '}
-                  <code className="font-mono">WHOP_PRO_MONTHLY_PLAN_ID</code> in server environment variables to launch Whop checkout links.
-                </>
-              )}
+              Upgrades are paused until payment verification finishes connecting. Your workspace remains safe on the Free plan — contact{' '}
+              <a href="mailto:bahaghazghazi@gmail.com" className="underline font-medium">bahaghazghazi@gmail.com</a> for assistance.
             </div>
           </div>
         </div>
@@ -813,53 +818,82 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
         )}
       </div>
 
-      {/* Hosted Checkout Ready Panel (Uses standard <a> link — no window.open) */}
+      {/* Centered Hosted Checkout Modal (never auto-charges or auto-approves) */}
       {activeCheckoutSession && (
         <div
-          className={`rounded-2xl border p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-            isDark
-              ? 'border-cyan-500/50 bg-cyan-950/25'
-              : 'border-cyan-300 bg-cyan-50'
-          }`}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cck-checkout-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
         >
-          <div className="space-y-1 text-xs">
-            <div className="flex items-center space-x-2">
-              <Sparkles className="w-4 h-4 text-cyan-500" />
-              <span className={`font-bold text-sm ${isDark ? 'text-cyan-200' : 'text-cyan-900'}`}>
-                Whop {activeCheckoutSession.sandbox ? 'Sandbox ' : ''}Checkout Session Ready
-              </span>
-            </div>
-            <p className={`${isDark ? 'text-slate-300' : 'text-slate-700'} font-mono tabular-nums`}>
-              Plan: {selectedProPlan?.name || 'Pro Monthly'} ({proPriceUsd !== undefined ? `$${proPriceUsd}/month` : 'monthly'}) • Session: {activeCheckoutSession.checkout_id}
-            </p>
-            <p className={textMuted}>
-              Open the hosted Whop checkout page below to complete payment. Access unlocks automatically once Whop delivers the signed payment webhook.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {toSafeExternalHref(activeCheckoutSession.purchase_url) && (
-              <a
-                href={toSafeExternalHref(activeCheckoutSession.purchase_url) || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center space-x-1.5"
+          <div className={`w-full max-w-md rounded-2xl border p-6 space-y-4 shadow-2xl ${bgCard}`}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center space-x-2">
+                <Sparkles className="w-5 h-5 text-cyan-400 shrink-0" />
+                <h3 id="cck-checkout-modal-title" className="font-bold text-base">
+                  Complete Your Payment on Whop
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveCheckoutSession(null)}
+                aria-label="Close checkout dialog"
+                className={`p-1 rounded-lg ${textMuted} hover:text-white`}
               >
-                <span>Complete Payment on Whop</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            )}
-            <button
-              type="button"
-              onClick={() => handleCopyCheckoutUrl(activeCheckoutSession.purchase_url)}
-              className={`px-3 py-2 rounded-xl border text-xs font-medium flex items-center space-x-1 hover:border-cyan-500 ${
-                isDark
-                  ? 'border-slate-700 bg-slate-900 text-slate-200'
-                  : 'border-slate-300 bg-white text-slate-800'
-              }`}
-            >
-              {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedUrl ? 'Copied' : 'Copy Link'}</span>
-            </button>
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className={`rounded-xl border p-3.5 text-xs font-mono space-y-1 ${bgSubtle}`}>
+              <div className="flex justify-between">
+                <span className={textMuted}>Plan</span>
+                <span className="font-bold">{selectedProPlan?.name || 'Pro Monthly'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className={textMuted}>Price</span>
+                <span className="font-bold text-cyan-400">{proPriceUsd !== undefined ? `$${proPriceUsd} / month` : 'Monthly'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className={textMuted}>Session</span>
+                <span className="truncate max-w-[200px]">{activeCheckoutSession.checkout_id}</span>
+              </div>
+            </div>
+
+            <p className={`text-xs leading-relaxed ${textMuted}`}>
+              You have <strong className={isDark ? 'text-white' : 'text-slate-900'}>not been charged yet</strong> and Pro is{' '}
+              <strong className={isDark ? 'text-white' : 'text-slate-900'}>not active yet</strong>. Open the secure Whop checkout page below to enter your payment details. Your plan unlocks automatically once Whop confirms payment.
+            </p>
+
+            <div className="flex flex-col gap-2.5 pt-1">
+              {toSafeExternalHref(activeCheckoutSession.purchase_url) && (
+                <a
+                  href={toSafeExternalHref(activeCheckoutSession.purchase_url) || '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center space-x-2"
+                >
+                  <span>Continue to Whop Checkout</span>
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCopyCheckoutUrl(activeCheckoutSession.purchase_url)}
+                  className={`flex-1 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-center space-x-1.5 hover:border-cyan-500 ${bgSubtle}`}
+                >
+                  {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedUrl ? 'Link Copied' : 'Copy Payment Link'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveCheckoutSession(null)}
+                  className={`px-4 py-2.5 rounded-xl border text-xs font-medium ${bgSubtle}`}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -993,9 +1027,10 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
 
             <div className="pt-5 space-y-2">
               {!monthlyPlanConfigured ? (
-                <div className={`rounded-xl border p-3 text-xs space-y-2 ${bgSubtle}`}>
+                <div className={`rounded-xl border p-3 text-xs space-y-1 ${bgSubtle}`}>
                   <p className={textMuted}>
-                    Monthly billing is not configured on this server (<code className="font-mono">WHOP_PRO_MONTHLY_PLAN_ID</code> unset).
+                    Monthly upgrades are temporarily unavailable. Please contact support at{' '}
+                    <a href="mailto:bahaghazghazi@gmail.com" className="underline">bahaghazghazi@gmail.com</a>.
                   </p>
                 </div>
               ) : !canManageBilling ? (
