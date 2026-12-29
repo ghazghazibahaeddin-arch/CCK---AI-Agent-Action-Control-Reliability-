@@ -4087,7 +4087,14 @@ export default function App() {
               }`}
             >
               {isBackendLive
-                ? `Engine · ${systemStatus?.database || 'Ready'}`
+                ? `Engine · ${
+                    systemStatus?.database
+                      ? systemStatus.database
+                          .replace(/\bSupabase\s+PostgreSQL\b/gi, 'Cloud Database')
+                          .replace(/\bPostgreSQL\b/gi, 'Cloud Database')
+                          .replace(/\bLocal\s+JSON\s+Store\b/gi, 'Standalone Store')
+                      : 'Ready'
+                  }`
                 : storageUnavailableDetail
                 ? 'Storage 503'
                 : 'Connecting'}
@@ -4097,7 +4104,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => navigateSection('billing')}
-                className={`hidden sm:flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors shrink-0 ${
                   entitlements?.is_pro
                     ? isDark
                       ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40 hover:bg-cyan-500/25'
@@ -4109,7 +4116,7 @@ export default function App() {
                 title="Manage Plan & Whop Billing"
               >
                 <CreditCard className="w-3.5 h-3.5 text-cyan-500" />
-                <span className="font-mono text-[11px]">{entitlements?.is_pro ? 'PRO' : 'FREE · Upgrade'}</span>
+                <span className="font-mono text-[11px]">{entitlements?.is_pro ? 'PRO' : 'Upgrade'}</span>
               </button>
             )}
 

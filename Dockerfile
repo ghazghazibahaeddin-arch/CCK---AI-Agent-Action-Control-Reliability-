@@ -10,11 +10,11 @@ COPY package.json package-lock.json* ./
 RUN npm ci
 
 COPY . .
+ENV NODE_ENV=production
 RUN npm run build \
   && printf '#!/bin/sh\ncd /app && exec npx tsx /app/src/cli/cck.ts "$@"\n' > /usr/local/bin/cck \
   && chmod +x /usr/local/bin/cck
 
-ENV NODE_ENV=production
 ENV PORT=3000
 
 EXPOSE 3000

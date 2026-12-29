@@ -1255,7 +1255,7 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
               </div>
               {whopStatus.config_status && whopStatus.config_status !== 'READY' && (
                 <div className={`text-xs font-mono ${isDark ? 'text-amber-300' : 'text-amber-800'}`}>
-                  Billing checkout config: {whopStatus.config_status}
+                  Online upgrades are temporarily unavailable while billing finishes connecting.
                 </div>
               )}
             </div>
@@ -1324,7 +1324,9 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
                             : 'border border-slate-300 hover:bg-slate-100 text-slate-900'
                       }`}
                     >
-                      {plan.plan_tier === 'free' ? 'Start Free Workspace' : `Choose ${plan.name}`}
+                      {plan.plan_tier === 'free'
+                        ? 'Start Free Workspace'
+                        : `Upgrade to ${plan.name} — $${plan.price_usd}/mo`}
                     </button>
                   </div>
                 ))}

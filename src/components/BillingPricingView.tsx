@@ -1060,7 +1060,7 @@ export const BillingPricingView: React.FC<BillingPricingViewProps> = ({
                     {creatingCheckout === selectedProKey
                       ? 'Creating Whop Checkout...'
                       : !checkoutReady
-                        ? 'Checkout Unavailable (Config Required)'
+                        ? 'Checkout Temporarily Unavailable'
                         : `Upgrade to ${selectedProPlan?.name || 'Pro Monthly'} — ${proPriceMonthly}`}
                   </span>
                   <ExternalLink className="w-3.5 h-3.5" />
